@@ -1,0 +1,1475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Pool</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #1a100a; font-family: Georgia, serif; color: #f6ead0; }
+  canvas { display: block; touch-action: none; }
+  #hud { position: fixed; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; }
+  #msg { background: #24140cdd; padding: 9px 14px; border-radius: 10px; font-size: 16px; white-space: pre-line; }
+  button.ui { pointer-events: auto; font: 600 15px Georgia, serif; color: #f6ead0; background: #4a2716; border: 1px solid #b98d45; border-radius: 10px; padding: 11px 16px; cursor: pointer; }
+  #shoot { position: fixed; right: 16px; bottom: 76px; background: #17603f; font-size: 18px; padding: 18px 24px; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #power { position: fixed; right: 16px; bottom: 62px; width: 140px; height: 7px; background: #0008; border-radius: 4px; }
+  #power i { display: block; height: 100%; width: 0; background: #ffd43b; border-radius: 4px; }
+  #spin { position: fixed; left: 16px; bottom: 70px; width: 76px; height: 76px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff, #e6dcc0 75%); border: 2px solid #b98d45; touch-action: none; cursor: crosshair; }
+  #spin i { position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; background: #2f6fb5; left: 50%; top: 50%; pointer-events: none; }
+  [hidden] { display: none !important; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">
+  <div id="msg">Loading...</div>
+  <button class="ui" id="bLobby" hidden>Lobby</button>
+  <button class="ui" id="bAgain" hidden>Restart</button>
+</div>
+<button class="ui" id="shoot" hidden>Hold to shoot</button>
+<div id="power" hidden><i></i></div>
+<div id="spin" title="Where the tip hits the ball" hidden><i></i></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const VERSION = 'Version 3';          // shown in the lobby, so you can tell which file is live
+
+// ==================== SETTINGS ====================
+const W = 1.12, L = 2.24, TABLE_Y = 0.76, R = 0.0286;   // meters
+const WALK_SPEED = 1.5, TURN = Math.PI / 6;
+const CUE_WEIGHT = 0.54, BALL_WEIGHT = 0.17;   // kg, real sizes
+const TIP_BOUNCE = 0.75;      // how springy the leather tip is
+const MISCUE = 0.55;          // hit further from the middle than this (1 = edge) and the tip slips
+const MAX_CUE = 6;            // fastest cue on computer, meters per second
+const RUSH_SECONDS = 90, BULLSEYE_SHOTS = 6, TRICK_TRIES = 3;
+const BOT_LEVELS = { Easy: 3.5, Medium: 1.3, Hard: 0.2 };   // aim error in degrees
+
+// ==================== PHYSICS ====================
+const G = 9.81, SLIDE = 0.2, ROLL = 0.13, STEP = 1 / 400;
+const CORNER = 0.09, SIDE = 0.066;   // half-openings of the pockets
+const POCKETS = [];
+for (const x of [-1, 1]) for (const z of [-1, 0, 1]) POCKETS.push(z
+  ? { x: x * (W / 2 + 0.025), z: z * (L / 2 + 0.025), r: 0.06, aimX: x * (W / 2 - 0.012), aimZ: z * (L / 2 - 0.012) }
+  : { x: x * (W / 2 + 0.045), z: 0, r: 0.052, aimX: x * W / 2, aimZ: 0 });
+
+// Each cushion: jaw, long edge, jaw
+const CUSHIONS = [];
+for (const s of [-1, 1]) {
+  const j = 0.05;
+  CUSHIONS.push([[-W/2 + CORNER - j, s*(L/2 + j)], [-W/2 + CORNER, s*L/2], [W/2 - CORNER, s*L/2], [W/2 - CORNER + j, s*(L/2 + j)]]);
+  for (const e of [-1, 1])
+    CUSHIONS.push([[s*(W/2 + j), e*(SIDE - 0.014)], [s*W/2, e*SIDE], [s*W/2, e*(L/2 - CORNER)], [s*(W/2 + j), e*(L/2 - CORNER + j)]]);
+}
+const WALLS = CUSHIONS.flatMap(c => [0, 1, 2].map(i => {
+  const [ax, az] = c[i], [bx, bz] = c[i + 1], dx = bx - ax, dz = bz - az;
+  return { ax, az, dx, dz, len2: dx * dx + dz * dz };
+}));
+
+const SQUIRT = 0.063;                 // side hits push the ball slightly the other way
+// Two balls touching: bounce, plus the friction that "throws" a cut ball off line
+function collide(a, b, nx, nz) {
+  const rel = (a.vx - b.vx) * nx + (a.vz - b.vz) * nz;
+  if (rel <= 0) return 0;
+  const p = rel * 0.975, tx = nz, tz = -nx;
+  const slip = (a.vx - b.vx) * tx + (a.vz - b.vz) * tz + R * (a.wy + b.wy);
+  const roll = R * ((a.wz + b.wz) * nx - (a.wx + b.wx) * nz), all = Math.hypot(slip, roll);
+  let f = 0;
+  if (all > 1e-6) f = Math.min((0.00995 + 0.108 * Math.exp(-1.088 * all)) * p, all / 7) * slip / all;
+  a.vx -= p * nx + f * tx; a.vz -= p * nz + f * tz;
+  b.vx += p * nx + f * tx; b.vz += p * nz + f * tz;
+  a.wy -= 2.5 / R * f; b.wy -= 2.5 / R * f;
+  return rel;
+}
+// Which way will a ball really go when hit? (cue ball rolling along d, touching at n)
+function thrown(dx, dz, nx, nz, v = 1.5, side = 0) {
+  const a = { vx: dx * v, vz: dz * v, wx: dz * v / R, wy: 2.5 * v * side / R, wz: -dx * v / R }, b = { vx: 0, vz: 0, wx: 0, wy: 0, wz: 0 };
+  collide(a, b, nx, nz);
+  const s = Math.hypot(b.vx, b.vz) || 1;
+  return [b.vx / s, b.vz / s];
+}
+
+class Sim {
+  constructor() { this.balls = []; this.reset(); }
+  reset() { this.log = { first: null, potted: [], rails: 0 }; }
+  add(n, x, z) { const b = { n, x, z, vx: 0, vz: 0, wx: 0, wy: 0, wz: 0, on: true }; this.balls.push(b); return b; }
+  get(n) { return this.balls.find(b => b.n === n); }
+  clone() { const s = new Sim(); s.balls = this.balls.filter(b => b.on).map(b => ({ ...b })); return s; }
+  strike(dx, dz, v, side = 0, top = 0) {
+    this.reset();
+    const b = this.get(0), k = 2.5 * v / R;
+    b.vx = dx * v; b.vz = dz * v;
+    b.wx = dz * k * top; b.wz = -dx * k * top; b.wy = k * side;
+  }
+  // A real cue hit. d = 3D cue direction, a/b = where the tip touches (right/up, 1 = edge of ball)
+  hit(d, a, b, cueSpeed) {
+    this.reset();
+    const ball = this.get(0), flat = Math.hypot(d.x, d.z), h2 = a * a + b * b, h = Math.sqrt(h2);
+    const right = { x: -d.z / flat, z: d.x / flat };
+    const up = { x: -d.x * d.y / flat, y: flat, z: -d.z * d.y / flat };
+    const deep = Math.sqrt(Math.max(0, 1 - h2));
+    const r = { x: right.x * a + up.x * b - d.x * deep, y: up.y * b - d.y * deep, z: right.z * a + up.z * b - d.z * deep };
+    const v = cueSpeed * (1 + TIP_BOUNCE) / (1 + BALL_WEIGHT / CUE_WEIGHT + 2.5 * h2);
+    ball.wx = ball.wy = ball.wz = 0;
+    if (h > MISCUE) {                                // tip slips: weak hit that squirts off sideways
+      ball.vx = -r.x * v * 0.45; ball.vz = -r.z * v * 0.45;
+      return { v: v * 0.45, miscue: true };
+    }
+    const k = 2.5 * v / R;                           // spin = offset x force
+    ball.wx = k * (r.y * d.z - r.z * d.y); ball.wy = k * (r.z * d.x - r.x * d.z); ball.wz = k * (r.x * d.y - r.y * d.x);
+    ball.vx = (d.x - right.x * a * SQUIRT) * v; ball.vz = (d.z - right.z * a * SQUIRT) * v;
+    return { v, miscue: false };
+  }
+  // Moves everything forward one tick. Returns true while anything is still moving.
+  step(onSound) {
+    const h = STEP, bs = this.balls;
+    let active = false;
+    for (const b of bs) {
+      b.moving = b.on && (b.vx || b.vz || b.wx || b.wz);
+      if (!b.moving) continue;
+      active = true;
+      const ux = b.vx + R * b.wz, uz = b.vz - R * b.wx, u = Math.hypot(ux, uz);
+      if (u > 3.5 * SLIDE * G * h) {               // sliding
+        const fx = -SLIDE * G * h * ux / u, fz = -SLIDE * G * h * uz / u;
+        b.vx += fx; b.vz += fz;
+        b.wx -= 2.5 / R * fz; b.wz += 2.5 / R * fx;
+      } else {                                      // rolling
+        b.vx -= ux * 2 / 7; b.vz -= uz * 2 / 7;
+        const v = Math.hypot(b.vx, b.vz), k = v > ROLL * h ? 1 - ROLL * h / v : 0;
+        b.vx *= k; b.vz *= k;
+        b.wx = b.vz / R; b.wz = -b.vx / R;
+        if (!k) b.wy = 0;
+      }
+      b.wy *= 1 - 0.7 * h;
+      b.x += b.vx * h; b.z += b.vz * h;
+    }
+    if (!active) return false;
+    // ball against ball
+    for (let i = 0; i < bs.length; i++) {
+      const a = bs[i]; if (!a.on) continue;
+      for (let j = i + 1; j < bs.length; j++) {
+        const b = bs[j]; if (!b.on || !(a.moving || b.moving)) continue;
+        const dx = b.x - a.x, dz = b.z - a.z, d2 = dx * dx + dz * dz;
+        if (d2 >= 4 * R * R || d2 === 0) continue;
+        const d = Math.sqrt(d2), nx = dx / d, nz = dz / d, push = (2 * R - d) / 2;
+        a.x -= nx * push; a.z -= nz * push; b.x += nx * push; b.z += nz * push;
+        const rel = collide(a, b, nx, nz);
+        if (!rel) continue;
+        a.moving = b.moving = true;
+        if (this.log.first === null && (a.n === 0 || b.n === 0)) this.log.first = a.n || b.n;
+        onSound?.('ball', rel, a);
+      }
+    }
+    for (const b of bs) {
+      if (!b.on || !b.moving) continue;
+      // pockets
+      let hole = POCKETS.findIndex(p => (b.x - p.x) ** 2 + (b.z - p.z) ** 2 < p.r * p.r);
+      if (hole < 0 && (Math.abs(b.x) > W / 2 + 0.06 || Math.abs(b.z) > L / 2 + 0.06))
+        hole = POCKETS.reduce((m, p, i) => Math.hypot(b.x - p.x, b.z - p.z) < Math.hypot(b.x - POCKETS[m].x, b.z - POCKETS[m].z) ? i : m, 0);
+      if (hole >= 0) {
+        b.on = false; b.vx = b.vz = b.wx = b.wy = b.wz = 0; b.hole = hole;
+        this.log.potted.push(b.n);
+        onSound?.('pocket', 1, b);
+        continue;
+      }
+      // cushions
+      if (Math.abs(b.x) < W / 2 - R && Math.abs(b.z) < L / 2 - R) continue;
+      for (const w of WALLS) {
+        const t = Math.max(0, Math.min(1, ((b.x - w.ax) * w.dx + (b.z - w.az) * w.dz) / w.len2));
+        const dx = b.x - w.ax - t * w.dx, dz = b.z - w.az - t * w.dz, d2 = dx * dx + dz * dz;
+        if (d2 >= R * R || d2 === 0) continue;
+        const d = Math.sqrt(d2), nx = dx / d, nz = dz / d;
+        b.x += nx * (R - d); b.z += nz * (R - d);
+        const vn = b.vx * nx + b.vz * nz;
+        if (vn >= 0) continue;
+        const kick = -vn * 1.84;
+        b.vx += kick * nx; b.vz += kick * nz;
+        // side spin grabs the cushion
+        const tx = nz, tz = -nx, slip = b.vx * tx + b.vz * tz - R * b.wy;
+        const f = -Math.sign(slip) * Math.min(0.14 * kick, Math.abs(slip) * 2 / 7);
+        b.vx += f * tx; b.vz += f * tz; b.wy -= 2.5 / R * f;
+        this.log.rails++;
+        onSound?.('rail', -vn, b);
+      }
+    }
+    return true;
+  }
+}
+const sim = new Sim();
+
+// ==================== SCENE ====================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x120a06);
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 40);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+const inVR = () => renderer.xr.isPresenting;
+
+const player = new THREE.Group();
+player.add(camera);
+const lobby = new THREE.Group(), arena = new THREE.Group(), table = new THREE.Group();
+table.position.y = TABLE_Y;
+arena.add(table);
+scene.add(player, lobby, arena);
+
+// Soft reflections for polished balls, brass and varnish
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.28;
+pmrem.dispose();
+scene.add(new THREE.HemisphereLight(0xffe2b8, 0x3a2012, 0.9));
+const lamp = new THREE.SpotLight(0xffe3b0, 15, 9, 1.0, 0.55);
+lamp.position.set(0, 2.34, 0);
+lamp.castShadow = true;
+lamp.shadow.mapSize.set(1024, 1024);
+lamp.shadow.bias = -0.0004;
+lamp.shadow.camera.near = 0.4; lamp.shadow.camera.far = 4;
+arena.add(lamp, lamp.target);
+const lobbyLamp = new THREE.PointLight(0xffd9a0, 16, 12, 1.6);
+lobbyLamp.position.set(0, 2.9, 0.6);
+lobby.add(lobbyLamp);
+
+// ==================== PAINTED TEXTURES ====================
+function paint(w, h, draw, rx = 1, ry = 1) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  draw(cv.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  return t;
+}
+const rnd = (a, b) => a + Math.random() * (b - a);
+function grain(c, x, y, w, h, base, dark) {                  // wood grain running left to right
+  c.save(); c.beginPath(); c.rect(x, y, w, h); c.clip();
+  c.fillStyle = base; c.fillRect(x, y, w, h);
+  for (let i = 0; i < h * 0.9; i++) {
+    const gy = y + Math.random() * h, amp = rnd(0, 3), ph = rnd(0, 6);
+    c.globalAlpha = rnd(0.04, 0.22); c.strokeStyle = Math.random() < 0.75 ? dark : '#ffd9a0'; c.lineWidth = rnd(0.4, 1.8);
+    c.beginPath(); for (let k = 0; k <= 16; k++) c.lineTo(x + w * k / 16, gy + Math.sin(k / 16 * Math.PI * 2 + ph) * amp); c.stroke();
+  }
+  c.restore();
+}
+const woodTex = paint(512, 256, (c, w, h) => grain(c, 0, 0, w, h, '#5e2a15', '#230b04'), 1, 2);
+const mapleTex = paint(256, 64, (c, w, h) => grain(c, 0, 0, w, h, '#dcb277', '#9c6c36'));
+const floorTex = paint(1024, 1024, (c, w, h) => {
+  for (let r = 0; r < 12; r++) {
+    const y = r * h / 12; let x = -rnd(0, 300);
+    while (x < w) { const len = 340; grain(c, x, y, len, h / 12, ['#6b3d20', '#7a4826', '#5f341a', '#734222'][Math.random() * 4 | 0], '#2a1207'); c.fillStyle = '#1c0c05'; c.fillRect(x, y, 2, h / 12); x += len; }
+    c.fillStyle = '#1c0c05'; c.fillRect(0, y, w, 2);
+  }
+}, 4, 4);
+const feltTex = paint(256, 256, (c, w, h) => {
+  c.fillStyle = '#126b44'; c.fillRect(0, 0, w, h);
+  for (let i = 0; i < 9000; i++) { c.fillStyle = Math.random() < 0.5 ? '#0d5a38' : '#1a7c51'; c.globalAlpha = 0.35; c.fillRect(Math.random() * w, Math.random() * h, rnd(1, 3), 1); }
+}, 4, 4);
+const paperTex = paint(256, 256, (c, w, h) => {              // damask wallpaper
+  c.fillStyle = '#23402f'; c.fillRect(0, 0, w, h); c.fillStyle = '#2c4e3a';
+  for (const [ox, oy] of [[64, 64], [192, 192]]) for (const m of [1, -1]) {
+    c.beginPath(); c.moveTo(ox, oy - 58); c.bezierCurveTo(ox + m * 52, oy - 30, ox + m * 10, oy + 4, ox + m * 34, oy + 22); c.bezierCurveTo(ox + m * 20, oy + 46, ox, oy + 40, ox, oy + 60); c.fill();
+    c.beginPath(); c.ellipse(ox + m * 42, oy - 34, 7, 16, m * 0.7, 0, 7); c.fill();
+  }
+}, 7, 2);
+const rugTex = paint(1024, 700, (c, w, h) => {
+  const bands = ['#2b1010', '#c9a45c', '#6d1a1c', '#1d2f45', '#c9a45c', '#7d2022'], size = [0, 26, 38, 76, 128, 138];
+  bands.forEach((col, i) => { c.fillStyle = col; c.fillRect(size[i], size[i], w - 2 * size[i], h - 2 * size[i]); });
+  c.fillStyle = '#d8b978';
+  for (let x = 110; x < w - 90; x += 44) for (const y of [102, h - 102]) { c.save(); c.translate(x, y); c.rotate(Math.PI / 4); c.fillRect(-9, -9, 18, 18); c.fillStyle = '#7d2022'; c.fillRect(-4, -4, 8, 8); c.restore(); c.fillStyle = '#d8b978'; }
+  for (let y = 150; y < h - 130; y += 44) for (const x of [102, w - 102]) { c.save(); c.translate(x, y); c.rotate(Math.PI / 4); c.fillRect(-9, -9, 18, 18); c.restore(); }
+  for (let r = 190; r > 20; r -= 28) { c.save(); c.translate(w / 2, h / 2); c.scale(1.6, 1); c.beginPath(); for (let k = 0; k <= 64; k++) { const a = k / 64 * Math.PI * 2, q = r * (1 + 0.09 * Math.cos(a * 12)); c.lineTo(Math.cos(a) * q, Math.sin(a) * q); } c.fillStyle = ['#1d2f45', '#c9a45c', '#6d1a1c', '#2b1010'][(r / 28 | 0) % 4]; c.fill(); c.restore(); }
+  for (let i = 0; i < 26000; i++) { c.fillStyle = Math.random() < 0.5 ? '#000' : '#fff'; c.globalAlpha = 0.05; c.fillRect(Math.random() * w, Math.random() * h, 2, 1); }
+});
+
+const std = o => new THREE.MeshStandardMaterial(o);
+const M = {
+  wood: std({ map: woodTex, roughness: 0.32 }), maple: std({ map: mapleTex, roughness: 0.3 }), floor: std({ map: floorTex, roughness: 0.5 }),
+  ebony: std({ color: 0x1b100b, roughness: 0.25 }), brass: std({ color: 0xc89a45, metalness: 1, roughness: 0.28, envMapIntensity: 3 }),
+  felt: std({ map: feltTex, roughness: 1, envMapIntensity: 0.2 }), cushion: std({ color: 0x0e5a39, roughness: 1, side: THREE.DoubleSide }),
+  paper: std({ map: paperTex, roughness: 0.95 }), plaster: std({ color: 0xcdbb98, roughness: 1 }), ivory: std({ color: 0xf4ead2, roughness: 0.35 }),
+  leather: std({ color: 0x5a1c17, roughness: 0.42 }), black: std({ color: 0x080605, roughness: 0.6 }), hole: new THREE.MeshBasicMaterial({ color: 0x020101 }),
+  chalk: std({ color: 0x2f6fb5, roughness: 1 }), rubber: std({ color: 0x141414, roughness: 0.9 }),
+  shade: std({ color: 0x0f5a38, roughness: 0.2, side: THREE.DoubleSide }), glow: new THREE.MeshBasicMaterial({ color: 0xffe2a8, toneMapped: false }),
+  glass: std({ color: 0xffd9a0, emissive: 0xffb75a, emissiveIntensity: 0.9, roughness: 0.4 }), rug: std({ map: rugTex, roughness: 1 }),
+  white: std({ color: 0xf3f0e8, roughness: 0.7 }), green: std({ color: 0x1f4a2a, roughness: 0.15 }), amber: std({ color: 0x8a4312, roughness: 0.1 }), wine: std({ color: 0x3d0c14, roughness: 0.15 }), clear: std({ color: 0x9fb3a8, roughness: 0.1 })
+};
+
+function mesh(geo, color, x, y, z, parent, glow) {
+  const m = new THREE.Mesh(geo, glow ? new THREE.MeshBasicMaterial({ color, toneMapped: false }) : new THREE.MeshStandardMaterial({ color, roughness: 0.5 }));
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+function solid(geo, mat, x, y, z, parent) { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m; }
+// Wooden beam with the grain following its longest side at real scale
+function beam(w, h, d, mat, x, y, z, parent) {
+  const g = new THREE.BoxGeometry(w, h, d), uv = g.attributes.uv, dims = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  const o = Math.random();
+  dims.forEach(([a, b], f) => { for (let i = f * 4; i < f * 4 + 4; i++) { const u = uv.getX(i) * a, v = uv.getY(i) * b; uv.setXY(i, (a >= b ? u : v) + o, (a >= b ? v : u) + o); } });
+  return solid(g, mat, x, y, z, parent);
+}
+const lathe = (pts, n = 28) => new THREE.LatheGeometry(pts.map(([r, y]) => new THREE.Vector2(r, y)), n);
+// Glue everything that shares a material into one piece, so the headset stays fast
+function bake(group) {
+  group.updateMatrixWorld(true);
+  const inv = group.matrixWorld.clone().invert(), sets = new Map(), old = [];
+  group.traverse(m => {
+    if (!m.isMesh) return;
+    let g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+    for (const k of Object.keys(g.attributes)) if (!['position', 'normal', 'uv'].includes(k)) g.deleteAttribute(k);
+    g.applyMatrix4(inv.clone().multiply(m.matrixWorld));
+    if (!sets.has(m.material)) sets.set(m.material, []);
+    sets.get(m.material).push(g); old.push(m);
+  });
+  group.clear();
+  for (const [mat, geos] of sets) { const m = new THREE.Mesh(mergeGeometries(geos), mat); m.castShadow = group.castShadow; m.receiveShadow = group.receiveShadow; group.add(m); }
+  return group;
+}
+
+// ==================== THE CLUB ROOM ====================
+const H = 4.5;                                               // half the room size
+{
+  const room = new THREE.Group(); room.receiveShadow = true;
+  const fl = solid(new THREE.PlaneGeometry(9, 9), M.floor, 0, 0, 0, room); fl.rotation.x = -Math.PI / 2;
+  const ce = solid(new THREE.PlaneGeometry(9, 9), M.plaster, 0, 3.5, 0, room); ce.rotation.x = Math.PI / 2;
+  for (const k of [-3, -1, 1, 3]) { beam(9, 0.16, 0.18, M.wood, 0, 3.43, k, room); beam(0.18, 0.13, 9, M.wood, k, 3.44, 0, room); }
+  for (let i = 0; i < 4; i++) {                              // four walls, built the same way
+    const w = new THREE.Group(); w.rotation.y = i * Math.PI / 2; room.add(w);
+    solid(new THREE.PlaneGeometry(9, 2.5), M.paper, 0, 2.25, -H, w);
+    beam(9, 1.02, 0.04, M.wood, 0, 0.51, -H + 0.02, w);
+    beam(9, 0.16, 0.08, M.wood, 0, 0.08, -H + 0.05, w);
+    beam(9, 0.07, 0.1, M.wood, 0, 1.05, -H + 0.05, w);
+    beam(9, 0.14, 0.12, M.wood, 0, 3.32, -H + 0.06, w); beam(9, 0.05, 0.18, M.wood, 0, 3.23, -H + 0.05, w);
+    for (let k = 0; k < 10; k++) {                           // raised panels
+      const x = -4.05 + k * 0.9;
+      for (const e of [-1, 1]) { beam(0.74, 0.035, 0.025, M.wood, x, 0.6 + e * 0.32, -H + 0.05, w); beam(0.035, 0.64, 0.025, M.wood, x + e * 0.355, 0.6, -H + 0.05, w); }
+      solid(new RoundedBoxGeometry(0.56, 0.48, 0.03, 2, 0.012), M.wood, x, 0.6, -H + 0.045, w);
+    }
+    for (const x of [-2.75, 2.75]) {                         // brass wall lamps
+      solid(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 24), M.brass, x, 2.0, -H + 0.02, w).rotation.x = Math.PI / 2;
+      solid(new THREE.TorusGeometry(0.06, 0.009, 8, 20, Math.PI), M.brass, x, 2.0, -H + 0.08, w).rotation.set(Math.PI, Math.PI / 2, 0);
+      solid(lathe([[0.012, 0], [0.035, 0.01], [0.02, 0.03]]), M.brass, x, 2.0, -H + 0.14, w);
+      solid(lathe([[0.025, 0], [0.05, 0.03], [0.055, 0.07], [0.045, 0.11], [0.065, 0.15]]), M.glass, x, 2.03, -H + 0.14, w);
+    }
+  }
+  const onWall = (i, x, y, fn) => { const g = new THREE.Group(), r = new THREE.Group(); r.rotation.y = i * Math.PI / 2; g.position.set(x, y, -H + 0.02); r.add(g); room.add(r); fn(g); };
+
+  // Paintings in gold frames
+  const scenes = [
+    (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, '#5c7488'); g.addColorStop(0.55, '#e0b987'); g.addColorStop(1, '#3a4a2c'); c.fillStyle = g; c.fillRect(0, 0, w, h);
+      for (let k = 0; k < 4; k++) { c.fillStyle = ['#61707a', '#4d5f55', '#3c4f38', '#273620'][k]; c.beginPath(); c.moveTo(0, h); for (let x = 0; x <= w; x += 8) c.lineTo(x, h * (0.48 + k * 0.12) + Math.sin(x / (60 + k * 17) + k * 2) * 24 + Math.sin(x / 17 + k) * 5); c.lineTo(w, h); c.fill(); } },
+    (c, w, h) => { const g = c.createRadialGradient(w / 2, h * 0.4, 20, w / 2, h / 2, w * 0.7); g.addColorStop(0, '#5a3c22'); g.addColorStop(1, '#170c07'); c.fillStyle = g; c.fillRect(0, 0, w, h); c.fillStyle = '#14553a'; c.fillRect(0, h * 0.68, w, h);
+      [['#c9a227', 0.3], ['#8c1f1f', 0.44], ['#151515', 0.58], ['#efe6cf', 0.75]].forEach(([col, x]) => { const q = c.createRadialGradient(w * x - 12, h * 0.6 - 14, 3, w * x, h * 0.62, 38); q.addColorStop(0, '#fff'); q.addColorStop(0.25, col); q.addColorStop(1, '#0a0503'); c.fillStyle = q; c.beginPath(); c.arc(w * x, h * 0.62, 36, 0, 7); c.fill(); }); }
+  ];
+  const art = scenes.map(f => std({ map: paint(512, 340, f), roughness: 0.6 }));
+  const picture = (w, h, mat) => g => {
+    solid(new THREE.PlaneGeometry(w, h), mat, 0, 0, 0.035, g);
+    for (const e of [-1, 1]) { solid(new RoundedBoxGeometry(w + 0.16, 0.08, 0.05, 2, 0.016), M.brass, 0, e * (h / 2 + 0.04), 0.03, g); solid(new RoundedBoxGeometry(0.08, h, 0.05, 2, 0.016), M.brass, e * (w / 2 + 0.04), 0, 0.03, g); }
+  };
+  onWall(0, 0, 2.2, picture(1.5, 1.0, art[1]));
+  onWall(2, -1.5, 2.15, picture(1.2, 0.8, art[0]));
+  onWall(1, 2.0, 2.15, picture(1.0, 0.66, art[0]));
+
+  // Cue rack on the left wall
+  onWall(1, 0, 1.85, g => {
+    solid(new RoundedBoxGeometry(1.5, 1.35, 0.03, 2, 0.01), M.wood, 0, 0, 0.015, g);
+    beam(1.6, 0.09, 0.13, M.wood, 0, -0.62, 0.08, g); beam(1.6, 0.07, 0.1, M.wood, 0, 0.42, 0.07, g); beam(1.66, 0.06, 0.16, M.wood, 0, 0.7, 0.08, g);
+    for (let k = 0; k < 7; k++) {
+      const x = -0.6 + k * 0.2, wrap = [M.leather, M.green, M.ebony, M.wine][k % 4];
+      solid(new THREE.CylinderGeometry(0.0065, 0.0105, 0.74, 12), M.maple, x, 0.42, 0.1, g);
+      solid(new THREE.CylinderGeometry(0.0107, 0.0107, 0.014, 12), M.brass, x, 0.045, 0.1, g);
+      solid(new THREE.CylinderGeometry(0.0107, 0.0125, 0.24, 12), M.ebony, x, -0.08, 0.1, g);
+      solid(new THREE.CylinderGeometry(0.0125, 0.0148, 0.38, 12), wrap, x, -0.39, 0.1, g);
+      solid(new THREE.CylinderGeometry(0.0066, 0.0066, 0.02, 12), M.ivory, x, 0.8, 0.1, g);
+    }
+  });
+
+  // Dartboard on the back wall
+  onWall(2, 1.4, 1.95, g => {
+    solid(new THREE.CylinderGeometry(0.36, 0.36, 0.03, 40), M.wood, 0, 0, 0.02, g).rotation.x = Math.PI / 2;
+    const face = std({ roughness: 0.9, map: paint(512, 512, (c, w) => {
+      c.translate(w / 2, w / 2); c.fillStyle = '#111'; c.fillRect(-w, -w, 2 * w, 2 * w);
+      for (let i = 0; i < 20; i++) { const a = (i - 0.5) * Math.PI / 10, b = a + Math.PI / 10; [[190, i % 2 ? '#1c6b3f' : '#9c2222'], [178, i % 2 ? '#e8dcc0' : '#161616'], [115, i % 2 ? '#1c6b3f' : '#9c2222'], [103, i % 2 ? '#e8dcc0' : '#161616']].forEach(([r, col]) => { c.fillStyle = col; c.beginPath(); c.moveTo(0, 0); c.arc(0, 0, r, a, b); c.fill(); });
+        c.fillStyle = '#e8dcc0'; c.font = 'bold 30px Georgia, serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; const m = i * Math.PI / 10 - Math.PI / 2; c.fillText([20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5][i], Math.cos(m) * 218, Math.sin(m) * 218); }
+      c.fillStyle = '#1c6b3f'; c.beginPath(); c.arc(0, 0, 18, 0, 7); c.fill(); c.fillStyle = '#9c2222'; c.beginPath(); c.arc(0, 0, 8, 0, 7); c.fill();
+    }) });
+    solid(new THREE.CircleGeometry(0.29, 40), face, 0, 0, 0.037, g);
+    solid(new THREE.TorusGeometry(0.29, 0.012, 8, 40), M.black, 0, 0, 0.037, g);
+  });
+
+  // Bar with shelves and bottles along the right wall
+  onWall(3, 0, 0, g => {
+    beam(2.9, 1.0, 0.45, M.wood, 0, 0.5, 0.35, g); solid(new RoundedBoxGeometry(3.05, 0.06, 0.6, 2, 0.02), M.ebony, 0, 1.03, 0.37, g);
+    solid(new THREE.CylinderGeometry(0.018, 0.018, 2.8, 12), M.brass, 0, 0.18, 0.66, g).rotation.z = Math.PI / 2;
+    for (let k = 0; k < 4; k++) solid(new RoundedBoxGeometry(0.6, 0.62, 0.03, 2, 0.012), M.wood, -1.05 + k * 0.7, 0.55, 0.58, g);
+    beam(2.7, 1.45, 0.03, M.wood, 0, 1.95, 0.03, g);
+    for (const y of [1.45, 1.9, 2.35]) beam(2.7, 0.03, 0.2, M.wood, 0, y, 0.12, g);
+    beam(2.86, 0.1, 0.26, M.wood, 0, 2.72, 0.13, g); for (const e of [-1, 1]) beam(0.07, 1.6, 0.22, M.wood, e * 1.36, 1.92, 0.12, g);
+    const shapes = [[[0.001, 0], [0.036, 0], [0.038, 0.17], [0.014, 0.22], [0.013, 0.29], [0.016, 0.3], [0.001, 0.3]], [[0.001, 0], [0.045, 0], [0.047, 0.11], [0.018, 0.17], [0.016, 0.24], [0.02, 0.25], [0.001, 0.25]], [[0.001, 0], [0.03, 0], [0.04, 0.06], [0.03, 0.14], [0.013, 0.2], [0.02, 0.23], [0.001, 0.23]]];
+    for (const y of [1.465, 1.915, 2.365]) for (let k = 0; k < 13; k++) { if (Math.random() < 0.12) continue; const q = shapes[Math.random() * 3 | 0]; solid(lathe(q, 14), [M.green, M.amber, M.wine, M.clear][Math.random() * 4 | 0], -1.2 + k * 0.2 + rnd(-0.03, 0.03), y, 0.13, g); }
+    for (const x of [-1, 0, 1]) {                            // bar stools
+      solid(lathe([[0.001, 0], [0.19, 0], [0.2, 0.02], [0.05, 0.05], [0.028, 0.1], [0.028, 0.66], [0.06, 0.7]]), M.ebony, x, 0, 1.05, g);
+      solid(lathe([[0.001, 0], [0.17, 0], [0.19, 0.03], [0.18, 0.07], [0.001, 0.09]]), M.leather, x, 0.69, 1.05, g); solid(new THREE.TorusGeometry(0.15, 0.01, 8, 28), M.brass, x, 0.26, 1.05, g).rotation.x = Math.PI / 2;
+    }
+  });
+
+  // Leather sofa under the dartboard wall
+  onWall(2, 0, 0, g => {
+    solid(new RoundedBoxGeometry(2.1, 0.26, 0.8, 3, 0.06), M.leather, 0, 0.27, 0.6, g);
+    solid(new RoundedBoxGeometry(2.1, 0.55, 0.22, 3, 0.09), M.leather, 0, 0.6, 0.28, g);
+    for (const x of [-0.56, 0.56]) solid(new RoundedBoxGeometry(1.08, 0.15, 0.62, 3, 0.05), M.leather, x, 0.45, 0.66, g);
+    for (const e of [-1, 1]) { solid(new RoundedBoxGeometry(0.2, 0.5, 0.82, 3, 0.09), M.leather, e * 1.1, 0.42, 0.6, g); for (const z of [0.3, 0.9]) solid(lathe([[0.02, 0], [0.04, 0.05], [0.045, 0.14]]), M.ebony, e * 1.05, 0, z, g); }
+    for (let r = 0; r < 2; r++) for (let k = 0; k < 9; k++) solid(new THREE.SphereGeometry(0.011, 8, 6), M.brass, -0.9 + k * 0.225 + (r ? 0.11 : 0), 0.64 + r * 0.11, 0.395, g);
+  });
+  scene.add(bake(room));
+}
+
+// ==================== THE TABLE ====================
+const RAIL_H = 0.037, CW = 0.05, WD = 0.13;
+// Outline of the bed (inner = true) or of the hole in the wooden rail (inner = false), with pocket curves
+function bedPath(inner, grow) {
+  const X = W / 2 + CW, Z = L / 2 + CW, pts = [];
+  const order = [[1, 0], [1, 1], [-1, 1], [-1, 0], [-1, -1], [1, -1]];
+  for (const [sx, sz] of order) {
+    const p = POCKETS.find(q => Math.sign(q.x) === sx && Math.sign(q.z) === sz), r = p.r + grow, ox = Math.sqrt(r * r - (X - Math.abs(p.x)) ** 2);
+    const A = [sx * X, p.z - (sz || sx) * ox], B = sz ? [p.x - sx * ox, sz * Z] : [sx * X, p.z + sx * ox];
+    const [from, to] = sz && sx * sz < 0 ? [B, A] : [A, B];
+    const a0 = Math.atan2(from[1] - p.z, from[0] - p.x); let a1 = Math.atan2(to[1] - p.z, to[0] - p.x);
+    if (inner) { while (a1 > a0) a1 -= 2 * Math.PI; } else while (a1 < a0) a1 += 2 * Math.PI;
+    for (let k = 0; k <= 20; k++) { const a = a0 + (a1 - a0) * k / 20; pts.push(new THREE.Vector2(p.x + Math.cos(a) * r, -(p.z + Math.sin(a) * r))); }
+  }
+  return pts;
+}
+{
+  const t = new THREE.Group(); t.castShadow = t.receiveShadow = true;
+  const lay = g => { g.rotateX(-Math.PI / 2); return g; };
+  solid(lay(new THREE.ShapeGeometry(new THREE.Shape(bedPath(true, 0)))), M.felt, 0, 0, 0, t);
+  // Wooden rail, one piece with rounded edges
+  const ox = W / 2 + CW + WD, oz = L / 2 + CW + WD, q = 0.09, rail = new THREE.Shape();
+  rail.moveTo(-ox + q, -oz); rail.lineTo(ox - q, -oz); rail.quadraticCurveTo(ox, -oz, ox, -oz + q); rail.lineTo(ox, oz - q); rail.quadraticCurveTo(ox, oz, ox - q, oz); rail.lineTo(-ox + q, oz); rail.quadraticCurveTo(-ox, oz, -ox, oz - q); rail.lineTo(-ox, -oz + q); rail.quadraticCurveTo(-ox, -oz, -ox + q, -oz);
+  rail.holes.push(new THREE.Path(bedPath(false, 0.006)));
+  solid(lay(new THREE.ExtrudeGeometry(rail, { depth: 0.07, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.006, bevelOffset: -0.006, bevelSegments: 3, curveSegments: 12 })), M.wood, 0, RAIL_H - 0.074, 0, t);
+  for (const c of CUSHIONS) solid(lay(new THREE.ExtrudeGeometry(new THREE.Shape(c.map(([x, z]) => new THREE.Vector2(x, -z))), { depth: RAIL_H - 0.001, bevelEnabled: false })), M.cushion, 0, 0, 0, t);
+  for (const p of POCKETS) {                                 // leather pockets with brass rims
+    const wall = solid(new THREE.CylinderGeometry(p.r + 0.005, p.r - 0.004, 0.085, 32, 1, true), M.black, p.x, -0.008, p.z, t); wall.geometry.scale(-1, 1, 1);
+    const ix = wall.geometry.index.array; for (let i = 0; i < ix.length; i += 3) [ix[i], ix[i + 1]] = [ix[i + 1], ix[i]]; 
+    solid(new THREE.CircleGeometry(p.r, 32), M.hole, p.x, -0.049, p.z, t).rotation.x = -Math.PI / 2;
+    const out = p.z ? Math.atan2(Math.sign(p.z), Math.sign(p.x)) : p.x > 0 ? 0 : Math.PI, span = p.z ? 3.5 : 2.9;
+    const rim = solid(new THREE.TorusGeometry(p.r + 0.007, 0.0065, 8, 32, span), M.brass, p.x, RAIL_H + 0.002, p.z, t);
+    rim.rotation.x = Math.PI / 2; rim.rotation.z = out - span / 2;
+  }
+  const dia = new THREE.CylinderGeometry(0.0085, 0.0085, 0.002, 4);   // rail sights
+  for (const s of [-1, 1]) {
+    for (const k of [-3, -2, -1, 1, 2, 3]) solid(dia, M.ivory, s * (W / 2 + CW + WD * 0.5), RAIL_H + 0.003, k * L / 8, t);
+    for (const k of [-1, 0, 1]) solid(dia, M.ivory, k * W / 4, RAIL_H + 0.003, s * (L / 2 + CW + WD * 0.5), t);
+    // apron with carved panels
+    beam(0.05, 0.2, L + 0.2, M.wood, s * (W / 2 + 0.1), -0.13, 0, t); beam(W + 0.2, 0.2, 0.05, M.wood, 0, -0.13, s * (L / 2 + 0.1), t);
+    beam(0.07, 0.025, L + 0.24, M.wood, s * (W / 2 + 0.105), -0.225, 0, t); beam(W + 0.24, 0.025, 0.07, M.wood, 0, -0.225, s * (L / 2 + 0.105), t);
+    for (const e of [-1, 1]) solid(new RoundedBoxGeometry(0.02, 0.11, 0.86, 2, 0.008), M.wood, s * (W / 2 + 0.13), -0.13, e * 0.52, t);
+    solid(new RoundedBoxGeometry(0.74, 0.11, 0.02, 2, 0.008), M.wood, 0, -0.13, s * (L / 2 + 0.13), t);
+    for (const e of [-1, 1]) {                               // turned legs
+      solid(new RoundedBoxGeometry(0.17, 0.2, 0.17, 2, 0.012), M.wood, s * W * 0.43, -0.2, e * L * 0.43, t);
+      solid(lathe([[0.001, 0], [0.075, 0], [0.085, 0.03], [0.06, 0.06], [0.045, 0.1], [0.055, 0.15], [0.09, 0.27], [0.095, 0.33], [0.07, 0.4], [0.05, 0.43], [0.08, 0.45], [0.08, 0.48]]), M.wood, s * W * 0.43, -TABLE_Y, e * L * 0.43, t);
+      solid(new THREE.TorusGeometry(0.062, 0.008, 8, 28), M.brass, s * W * 0.43, -TABLE_Y + 0.06, e * L * 0.43, t).rotation.x = Math.PI / 2;
+    }
+  }
+  beam(W + 0.14, 0.03, L + 0.14, M.wood, 0, -0.066, 0, t);
+  table.add(bake(t));
+
+  // Billiard lamp: brass bar with three green shades
+  const l = new THREE.Group();
+  solid(new THREE.CylinderGeometry(0.014, 0.014, 1.7, 12), M.brass, 0, 2.75, 0, l).rotation.x = Math.PI / 2;
+  for (const z of [-0.45, 0.45]) solid(new THREE.CylinderGeometry(0.007, 0.007, 0.65, 8), M.brass, 0, 3.07, z, l);
+  for (const z of [-0.7, 0, 0.7]) {
+    solid(new THREE.CylinderGeometry(0.01, 0.01, 0.14, 8), M.brass, 0, 2.68, z, l); solid(lathe([[0.02, 0.05], [0.045, 0.03], [0.05, 0]]), M.brass, 0, 2.6, z, l);
+    solid(lathe([[0.045, 0.22], [0.08, 0.2], [0.14, 0.13], [0.185, 0.04], [0.2, 0]], 36), M.shade, 0, 2.39, z, l); solid(new THREE.TorusGeometry(0.2, 0.007, 8, 40), M.brass, 0, 2.39, z, l).rotation.x = Math.PI / 2;
+    solid(new THREE.SphereGeometry(0.045, 16, 12), M.glow, 0, 2.47, z, l);
+  }
+  arena.add(bake(l));
+  const rug = new THREE.Mesh(new THREE.PlaneGeometry(4.4, 3.2), M.rug); rug.rotation.set(-Math.PI / 2, 0, Math.PI / 2); rug.position.y = 0.004; rug.receiveShadow = true; arena.add(rug);
+}
+const pocketGlow = POCKETS.map(p => {
+  const ring = mesh(new THREE.TorusGeometry(p.r + 0.012, 0.007, 8, 32), 0xffd76a, p.x, RAIL_H + 0.009, p.z, table, true);
+  ring.rotation.x = Math.PI / 2; ring.visible = false;
+  return ring;
+});
+const bull = new THREE.Group();          // Bullseye target
+[[0.30, 0x1d3a5c], [0.20, 0xe8dcc0], [0.12, 0x8c1f1f], [0.05, 0xd9b266]].forEach(([r, c], i) => {
+  const m = mesh(new THREE.CircleGeometry(r, 48), c, 0, 0.001 + i * 0.0006, 0, bull);
+  m.rotation.x = -Math.PI / 2; m.receiveShadow = true;
+});
+table.add(bull);
+
+// ==================== BALLS ====================
+const COLORS = ['#f4c20d', '#1a4fc4', '#d62828', '#5b2a86', '#f07818', '#12753b', '#7d1f2b', '#151515'];
+function ballTexture(n) {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 256;
+  const c = cv.getContext('2d'), color = COLORS[(n + 7) % 8];
+  c.fillStyle = n === 0 || n > 8 ? '#fffdf2' : color; c.fillRect(0, 0, 512, 256);
+  if (n > 8) { c.fillStyle = color; c.fillRect(0, 64, 512, 128); }
+  for (const x of [128, 384]) {
+    c.fillStyle = n ? '#fffdf2' : '#e03131';
+    c.beginPath(); c.arc(x, 128, n ? 40 : 9, 0, 7); c.fill();
+    if (!n) continue;
+    c.fillStyle = '#111'; c.font = 'bold 48px sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText(n, x, 131);
+  }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const ballGeo = new THREE.SphereGeometry(R, 32, 20);
+const ballMesh = [...Array(16).keys()].map(n => {
+  const m = new THREE.Mesh(ballGeo, new THREE.MeshPhysicalMaterial({ map: ballTexture(n), roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.03, envMapIntensity: 0.8 }));
+  m.castShadow = true; m.visible = false;
+  table.add(m);
+  return m;
+});
+const axis = new THREE.Vector3(), quat = new THREE.Quaternion();
+function drawBalls(dt) {
+  for (const b of sim.balls) {
+    const m = ballMesh[b.n];
+    if (b.on) {
+      m.visible = true; m.position.set(b.x, R, b.z);
+      const w = Math.hypot(b.wx, b.wy, b.wz);
+      if (w > 0.01 && state === 'rolling') m.quaternion.premultiply(quat.setFromAxisAngle(axis.set(b.wx / w, b.wy / w, b.wz / w), w * dt));
+    } else if (m.visible) {                 // drop into the pocket
+      const p = POCKETS[b.hole];
+      m.position.x += (p.x - m.position.x) * Math.min(1, dt * 14);
+      m.position.z += (p.z - m.position.z) * Math.min(1, dt * 14);
+      m.position.y -= dt * 0.55;
+      if (m.position.y < -0.055) m.visible = false;
+    }
+  }
+}
+function setBalls(list) {                   // list of [number, x, z]
+  sim.balls = []; sim.reset();
+  ballMesh.forEach(m => { m.visible = false; });
+  for (const [n, x, z] of list) { sim.add(n, x, z); ballMesh[n].rotation.set(-0.9, 0, 0); }
+  drawBalls(0);
+}
+function respot(n, x, z) {
+  let b = sim.get(n) || sim.add(n, x, z);
+  while (!spotFree(x, z, n)) { z -= R; if (z < -L / 2 + 2 * R) { z = L / 2 - 2 * R; x += R; } }
+  Object.assign(b, { x, z, on: true, vx: 0, vz: 0, wx: 0, wy: 0, wz: 0 });
+  ballMesh[n].rotation.set(-0.9, 0, 0);
+}
+const spotFree = (x, z, ignore = 0) => Math.abs(x) <= W / 2 - R && Math.abs(z) <= L / 2 - R &&
+  POCKETS.every(p => Math.hypot(p.x - x, p.z - z) > p.r + R) &&
+  sim.balls.every(b => !b.on || b.n === ignore || Math.hypot(b.x - x, b.z - z) > 2.02 * R);
+function randomSpot(edge = 0.12) {
+  for (let i = 0; i < 400; i++) {
+    const x = (Math.random() - 0.5) * (W - 2 * edge), z = (Math.random() - 0.5) * (L - 2 * edge);
+    if (spotFree(x, z, -1)) return [x, z];
+  }
+  return [0, 0];
+}
+
+// ==================== CUE + AIM LINE ====================
+const CUE_LEN = 1.45, HOLD = 1.1;           // HOLD = back hand to tip
+const FORWARD = new THREE.Vector3(0, 0, -1), UP = new THREE.Vector3(0, 1, 0);
+function makeCue(color) {
+  const g = new THREE.Group(), stat = new THREE.Group();
+  const wrap = new THREE.MeshStandardMaterial({ color, roughness: 0.85 });
+  const part = (r1, r2, len, start, mat) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(r1, r2, len, 20), mat); m.rotation.x = -Math.PI / 2; m.position.z = start + len / 2; m.castShadow = true; stat.add(m); };
+  part(0.0056, 0.0063, 0.006, 0, M.chalk);
+  part(0.0063, 0.0064, 0.022, 0.006, M.ivory);             // ferrule
+  part(0.0064, 0.0104, 0.71, 0.028, M.maple);              // shaft
+  part(0.0106, 0.0107, 0.012, 0.738, M.brass);             // joint
+  part(0.0107, 0.0122, 0.24, 0.75, M.ebony);               // forearm
+  for (let i = 0; i < 4; i++) {                            // inlaid points
+    const p = new THREE.Mesh(new THREE.ConeGeometry(0.0062, 0.19, 4), i % 2 ? M.maple : M.ivory);
+    p.rotation.x = -Math.PI / 2; p.position.set(Math.cos(i * Math.PI / 2) * 0.0072, Math.sin(i * Math.PI / 2) * 0.0072, 0.895); stat.add(p);
+  }
+  part(0.0123, 0.0123, 0.005, 0.99, M.brass);
+  part(0.0124, 0.0138, 0.3, 0.995, wrap);                  // wrap
+  part(0.0139, 0.0139, 0.005, 1.295, M.brass);
+  part(0.0139, 0.0148, 0.12, 1.3, M.ebony);                // sleeve
+  part(0.015, 0.0135, 0.03, 1.42, M.rubber);
+  bake(stat); g.add(stat);
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+const cue = makeCue(0x1d4a36), botCue = makeCue(0x6b1a24);
+function pointCue(c, tip, dir) { c.visible = true; c.position.copy(tip); c.quaternion.setFromUnitVectors(FORWARD, dir); }
+
+// Smallest tilt that keeps the cue above the rail behind the ball
+function cueTilt(dx, dz) {
+  const b = sim.get(0);
+  const tx = dx ? (dx > 0 ? b.x + W / 2 : W / 2 - b.x) / Math.abs(dx) : 9, tz = dz ? (dz > 0 ? b.z + L / 2 : L / 2 - b.z) / Math.abs(dz) : 9;
+  return Math.max(0.06, Math.min(0.6, Math.atan(0.03 / Math.max(0.02, Math.min(tx, tz)))));
+}
+const tmpDir = new THREE.Vector3(), tmpTip = new THREE.Vector3(), tmpR = new THREE.Vector3(), tmpU = new THREE.Vector3(), mid = new THREE.Vector3();
+function cueAxes(d) { tmpR.crossVectors(d, UP).normalize(); tmpU.crossVectors(tmpR, d); }
+const ballMid = () => { const b = sim.get(0); return mid.set(b.x, TABLE_Y + R, b.z); };
+// Draw the cue so its tip touches the ball at a/b, pulled back by gap
+function cueTouching(c, d, a, b, gap) {
+  cueAxes(d);
+  const deep = Math.sqrt(Math.max(0, 1 - a * a - b * b)) * R;
+  tmpTip.copy(ballMid()).addScaledVector(tmpR, a * R).addScaledVector(tmpU, b * R).addScaledVector(d, -deep - gap);
+  pointCue(c, tmpTip, d);
+}
+function tilted(out, dx, dz, tilt) { return out.set(dx * Math.cos(tilt), -Math.sin(tilt), dz * Math.cos(tilt)); }
+function cueAtBall(c, dx, dz, gap, a = 0, b = 0) { tilted(tmpDir, dx, dz, cueTilt(dx, dz)); cueTouching(c, tmpDir, a, b, gap); }
+
+// Close-up of the cue ball that shows where the tip will touch
+const tipView = new THREE.Group(); tipView.visible = false; scene.add(tipView);
+mesh(new THREE.CircleGeometry(0.036, 40), 0xb98d45, 0, 0, 0, tipView, true);
+mesh(new THREE.CircleGeometry(0.033, 40), 0xfff8e6, 0, 0, 0.0005, tipView, true);
+mesh(new THREE.RingGeometry(0.033 * MISCUE - 0.0006, 0.033 * MISCUE + 0.0006, 40), 0xc0392b, 0, 0, 0.001, tipView, true);
+const tipDot = mesh(new THREE.CircleGeometry(0.0055, 24), 0x2f6fb5, 0, 0, 0.0015, tipView, true);
+function showTip(a, b) {
+  tipView.visible = true;
+  tipView.position.copy(ballMid()); tipView.position.y += 0.13;
+  camera.getWorldPosition(tmpTip); tipView.lookAt(tmpTip);
+  const h = Math.hypot(a, b), k = h > 1.05 ? 1.05 / h : 1;
+  tipDot.position.set(a * k * 0.033, b * k * 0.033, 0.0015);
+  tipDot.material.color.setHex(h > MISCUE ? 0xc0392b : 0x2f6fb5);
+}
+
+const makeLine = (color, n) => {
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color })); l.frustumCulled = false; l.visible = false; return l;
+};
+const aimLine = makeLine(0xffffff, 3), hitLine = makeLine(0xffe04a, 2);
+const ghost = mesh(new THREE.TorusGeometry(R, 0.0018, 6, 32), 0xffffff, 0, 0.003, 0, table, true);
+ghost.rotation.x = Math.PI / 2;
+const readyRing = mesh(new THREE.TorusGeometry(R * 1.7, 0.003, 6, 32), 0xe8c268, 0, 0.003, 0, table, true);
+readyRing.rotation.x = Math.PI / 2;
+table.add(aimLine, hitLine);
+function setLine(l, pts) { pts.forEach((p, i) => l.geometry.attributes.position.setXYZ(i, p[0], 0.004, p[1])); l.geometry.attributes.position.needsUpdate = true; l.visible = true; }
+function hideAim() { tipView.visible = aimLine.visible = hitLine.visible = ghost.visible = readyRing.visible = false; }
+
+// First ball the cue ball would touch along a direction
+function castBall(x, z, dx, dz, skip = [0]) {
+  let best = null;
+  for (const b of sim.balls) {
+    if (!b.on || skip.includes(b.n)) continue;
+    const ox = b.x - x, oz = b.z - z, along = ox * dx + oz * dz, off2 = ox * ox + oz * oz - along * along;
+    if (along <= 0 || off2 >= 4 * R * R) continue;
+    const d = along - Math.sqrt(4 * R * R - off2);
+    if (!best || d < best.d) best = { d, b };
+  }
+  return best;
+}
+function showAim(dx, dz, side = 0) {
+  if (!aimHelp) { aimLine.visible = hitLine.visible = ghost.visible = false; return; }
+  [dx, dz] = [dx + dz * side * SQUIRT, dz - dx * side * SQUIRT];
+  const b = sim.get(0), hx = W / 2 - R, hz = L / 2 - R;
+  const wx = dx ? (Math.sign(dx) * hx - b.x) / dx : 99, wz = dz ? (Math.sign(dz) * hz - b.z) / dz : 99, wall = Math.min(wx, wz);
+  const hit = castBall(b.x, b.z, dx, dz);
+  ghost.visible = !!hit && hit.d < wall;
+  if (ghost.visible) {
+    const gx = b.x + dx * hit.d, gz = b.z + dz * hit.d, nx = (hit.b.x - gx) / (2 * R), nz = (hit.b.z - gz) / (2 * R);
+    const [tx, tz] = thrown(dx, dz, nx, nz, 1.5, side * 0.6);
+    ghost.position.set(gx, 0.003, gz);
+    setLine(aimLine, [[b.x, b.z], [gx, gz], [gx, gz]]);
+    setLine(hitLine, [[hit.b.x, hit.b.z], [hit.b.x + tx * 0.4, hit.b.z + tz * 0.4]]);
+  } else {
+    const ex = b.x + dx * wall, ez = b.z + dz * wall, flipX = wx < wz;
+    setLine(aimLine, [[b.x, b.z], [ex, ez], [ex + (flipX ? -dx : dx) * 0.35, ez + (flipX ? dz : -dz) * 0.35]]);
+    hitLine.visible = false;
+  }
+}
+
+// ==================== SOUND + VIBRATION ====================
+let audio;
+function wakeAudio() { audio ??= new (window.AudioContext || window.webkitAudioContext)(); if (audio.state === 'suspended') audio.resume(); }
+addEventListener('pointerdown', wakeAudio);
+let lastSound = 0;
+function beep(freq, len, vol, type = 'sine', slide = 1) {
+  if (!audio) return;
+  const t = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(freq * slide, t + len);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + len);
+}
+function playHit(kind, power) {
+  const now = performance.now();
+  if (kind !== 'pocket' && (now - lastSound < 12 || power < 0.03)) return;
+  lastSound = now;
+  const v = Math.min(0.35, 0.04 + power * 0.07);
+  if (kind === 'ball') { beep(2300 + Math.random() * 300, 0.035, v, 'triangle', 0.7); beep(5200, 0.012, v * 0.5, 'square', 0.6); };
+  if (kind === 'rail') beep(170, 0.09, v, 'sine', 0.6);
+  if (kind === 'pocket') { beep(260, 0.22, 0.3, 'sine', 0.35); beep(90, 0.3, 0.25, 'triangle', 0.6); }
+}
+const chime = good => (good ? [523, 659, 784] : [330, 247]).forEach((f, i) => setTimeout(() => beep(f, 0.25, 0.15, 'triangle'), i * 110));
+function buzz(hand, strength, ms) { try { hands[hand]?.source.gamepad?.hapticActuators?.[0]?.pulse(strength, ms); } catch { /* no vibration */ } }
+
+// ==================== TEXT PANELS + BUTTONS ====================
+const buttons = [];
+function makePanel(w, h, parent, draw, now = true) {
+  const cv = document.createElement('canvas'); cv.width = 800; cv.height = Math.round(800 * h / w);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, transparent: true, toneMapped: false }));
+  m.redraw = fn => { const c = cv.getContext('2d'); c.clearRect(0, 0, cv.width, cv.height); (fn || draw)(c, cv.width, cv.height); tex.needsUpdate = true; };
+  if (draw && now) m.redraw();
+  parent.add(m);
+  return m;
+}
+function card(c, w, h, fill, edge) {
+  c.beginPath(); c.roundRect(8, 8, w - 16, h - 16, 40); c.fillStyle = fill; c.fill();
+  c.lineWidth = 10; c.strokeStyle = edge; c.stroke();
+}
+function plaque(c, w, h, fill) {          // painted board with a gold double border
+  const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, fill); g.addColorStop(1, '#0d1711');
+  c.fillStyle = g; c.fillRect(0, 0, w, h);
+  c.strokeStyle = '#d9b266'; c.lineWidth = 6; c.strokeRect(20, 20, w - 40, h - 40);
+  c.lineWidth = 2; c.strokeRect(32, 32, w - 64, h - 64);
+}
+function write(c, text, x, y, size, color = '#f6ead0', max = 740) {
+  c.fillStyle = color; c.font = `700 ${size}px Georgia, serif`; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.fillText(text, x, y, max);
+}
+function makeButton(w, h, parent, edge, lines, onClick) {   // lines() gives [title, small text...]
+  const b = makePanel(w, h, parent, (c, cw, ch) => {
+    plaque(c, cw, ch, b?.hover ? '#25734d' : onClick ? edge : '#4b443c');
+    const [title, ...rest] = lines(), size = rest.length ? ch * 0.2 : ch * 0.42;
+    write(c, title, cw / 2, rest.length ? ch * 0.27 : ch / 2, size);
+    rest.forEach((t, i) => write(c, t, cw / 2, ch * (0.53 + i * 0.2), ch * 0.115, '#e3cf9d'));
+  }, false);
+  b.onClick = onClick; b.redraw();
+  const t = Math.min(0.045, h * 0.13), frame = new THREE.Group();       // real wooden frame around it
+  for (const e of [-1, 1]) {
+    solid(new RoundedBoxGeometry(w + 2 * t, t, 0.035, 2, 0.008), M.wood, 0, e * (h / 2 + t / 2), 0, frame);
+    solid(new RoundedBoxGeometry(t, h, 0.035, 2, 0.008), M.wood, e * (w / 2 + t / 2), 0, 0, frame);
+  }
+  solid(new THREE.BoxGeometry(w + t, h + t, 0.012), M.wood, 0, 0, -0.012, frame);
+  bake(frame); b.add(frame);
+  buttons.push(b);
+  return b;
+}
+
+// ==================== LOBBY ====================
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem('vrpool_' + k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('vrpool_' + k, JSON.stringify(v)); } catch { /* storage blocked */ } }
+};
+let botLevel = store.get('level', 'Medium'), lefty = store.get('lefty', false);
+let useLock = store.get('lock', true), aimHelp = store.get('aim', true);
+if (!(botLevel in BOT_LEVELS)) botLevel = 'Medium';
+
+// The bot: a brass gentleman with a top hat, monocle and bow tie
+function robot(parent) {
+  const g = new THREE.Group(), s = new THREE.Group(); s.castShadow = true;
+  solid(lathe([[0.001, -0.15], [0.07, -0.14], [0.125, -0.08], [0.14, 0.02], [0.12, 0.1], [0.07, 0.145], [0.001, 0.15]], 32), M.ivory, 0, 0, 0, s);
+  solid(new RoundedBoxGeometry(0.2, 0.085, 0.05, 3, 0.02), M.ebony, 0, 0.03, -0.115, s);
+  for (const e of [-1, 1]) {
+    solid(new THREE.SphereGeometry(0.018, 16, 12), M.glow, e * 0.05, 0.032, -0.137, s);
+    solid(new THREE.CylinderGeometry(0.032, 0.032, 0.03, 20), M.brass, e * 0.14, 0.01, 0, s).rotation.z = Math.PI / 2;
+    for (const k of [0, 1]) { const m = solid(new THREE.CapsuleGeometry(0.009, 0.045, 4, 10), M.ebony, e * (0.024 + k * 0.03), -0.045 + k * 0.006, -0.128 + k * 0.01, s); m.rotation.z = e * (1.25 + k * 0.5); }
+    const bow = solid(new THREE.ConeGeometry(0.035, 0.07, 14), M.leather, e * 0.035, -0.165, -0.06, s); bow.rotation.z = e * Math.PI / 2; bow.scale.z = 0.5;
+    solid(new THREE.SphereGeometry(0.04, 16, 12), M.white, e * 0.21, -0.2, -0.05, s);
+    solid(new THREE.CylinderGeometry(0.031, 0.027, 0.03, 16), M.brass, e * 0.2, -0.165, -0.035, s);
+    for (let k = 0; k < 3; k++) solid(new THREE.CapsuleGeometry(0.0115, 0.03, 4, 8), M.white, e * 0.21 + (k - 1) * 0.023, -0.215, -0.09, s).rotation.x = 1.2;
+  }
+  solid(new THREE.TorusGeometry(0.031, 0.004, 8, 28), M.brass, 0.05, 0.032, -0.15, s);
+  solid(new THREE.SphereGeometry(0.014, 12, 10), M.leather, 0, -0.165, -0.07, s);
+  solid(lathe([[0.03, 0], [0.055, -0.02], [0.07, -0.06], [0.05, -0.11], [0.02, -0.13], [0.001, -0.135]]), M.brass, 0, -0.14, 0, s);
+  const hat = new THREE.Group(); hat.position.set(0, 0.105, 0.01); hat.rotation.z = 0.1; s.add(hat);
+  solid(lathe([[0.001, 0], [0.16, 0.004], [0.17, 0.014], [0.1, 0.012], [0.095, 0.05], [0.105, 0.17], [0.1, 0.176], [0.001, 0.178]], 32), M.black, 0, 0, 0, hat);
+  solid(new THREE.CylinderGeometry(0.099, 0.097, 0.03, 32), M.leather, 0, 0.034, 0, hat);
+  g.add(bake(s)); parent.add(g);
+  return g;
+}
+// White snooker glove, fingers curled around the cue
+function makeGlove() {
+  const g = new THREE.Group(), s = new THREE.Group();
+  solid(new RoundedBoxGeometry(0.035, 0.085, 0.095, 4, 0.016), M.white, 0.012, -0.005, 0.01, s);
+  for (let i = 0; i < 4; i++) {
+    const z = -0.03 + i * 0.022, r = 0.0105 - i * 0.0006;
+    const bit = (x, y, len, rot) => { const m = solid(new THREE.CapsuleGeometry(r, len, 4, 10), M.white, x, y, z, s); m.rotation.z = rot; };
+    bit(0.004, 0.036, 0.026, 1.25); bit(-0.021, 0.022, 0.022, 0.15); bit(-0.014, -0.004, 0.018, -0.9);
+  }
+  const th = solid(new THREE.CapsuleGeometry(0.0125, 0.04, 4, 10), M.white, 0.0, 0.035, -0.045, s); th.rotation.set(1.35, 0, 0.35);
+  const cuff = solid(new THREE.CylinderGeometry(0.031, 0.034, 0.045, 24), M.ebony, 0.012, -0.008, 0.075, s); cuff.rotation.x = Math.PI / 2;
+  solid(new THREE.SphereGeometry(0.006, 10, 8), M.brass, 0.046, -0.008, 0.08, s);
+  g.add(bake(s));
+  return g;
+}
+const props = [];
+const propBalls = (g, ns) => ns.forEach((n, i) => {
+  const m = new THREE.Mesh(ballGeo, ballMesh[n].material); m.scale.setScalar(2.6);
+  m.position.set((i - (ns.length - 1) / 2) * 0.16, 0, 0); g.add(m);
+  solid(lathe([[0.05, -0.12], [0.055, -0.11], [0.02, -0.095], [0.045, -0.062]]), M.brass, m.position.x, 0, 0, g);
+});
+const KIOSKS = [
+  ['#5a1f1f', () => ['Trick Shots', '1 player mini game', `Best: ${store.get('trick', 0)} / ${LEVELS.length * 3} stars`], () => start('trick'), g => propBalls(g, [8, 0])],
+  ['#1c4a34', () => ['Ball Rush', '1 player mini game', `Best: ${store.get('rush', 0)} points`], () => start('rush'), g => {   // brass hourglass
+    solid(lathe([[0.07, -0.11], [0.066, -0.06], [0.012, 0], [0.066, 0.06], [0.07, 0.11]]), M.clear, 0, 0.01, 0, g);
+    solid(lathe([[0.001, -0.025], [0.045, -0.1], [0.06, -0.109], [0.001, -0.109]]), M.maple, 0, 0.0115, 0, g);
+    for (const e of [-1, 1]) solid(lathe([[0.001, 0], [0.1, 0], [0.105, 0.012], [0.095, 0.024], [0.001, 0.024]]), M.brass, 0, e > 0 ? 0.12 : -0.122, 0, g);
+    for (let k = 0; k < 3; k++) solid(new THREE.CylinderGeometry(0.008, 0.008, 0.23, 10), M.brass, Math.cos(k * 2.09) * 0.085, 0.01, Math.sin(k * 2.09) * 0.085, g);
+  }],
+  ['#1c4a34', () => ['1v1 vs Bot', '8-ball', `Wins ${store.get('wins', 0)}   Losses ${store.get('losses', 0)}`], () => start('bot'), g => { const r = robot(g); r.rotation.y = Math.PI; r.position.y = 0.17; }],
+  ['#5a1f1f', () => ['Bullseye', '1 player mini game', `Best: ${store.get('bull', 0)} points`], () => start('bull'), g => {
+    [[0.17, M.wood], [0.15, M.ivory], [0.105, M.leather], [0.06, M.ivory], [0.028, M.brass]].forEach(([r, m], i) => { solid(new THREE.CylinderGeometry(r, r, 0.03 + i * 0.006, 40), m, 0, 0.06, 0, g).rotation.x = Math.PI / 2; });
+    beam(0.03, 0.34, 0.02, M.wood, 0, 0.03, -0.05, g).rotation.x = 0.3;
+  }],
+  ['#4b443c', () => ['1v1 Online', 'Coming soon'], null, g => propBalls(g, [9, 10])]
+];
+function buildLobby() {
+  const still = new THREE.Group(); lobby.add(still);
+  KIOSKS.forEach(([color, lines, click, prop], i) => {
+    const a = (i - 2) * 0.54, g = new THREE.Group(), st = new THREE.Group();
+    g.position.set(Math.sin(a) * 3, 0, 1 - Math.cos(a) * 3);
+    g.rotation.y = -a; lobby.add(g);
+    st.position.copy(g.position); st.rotation.copy(g.rotation); still.add(st);
+    makeButton(1.3, 0.74, g, color, lines, click).position.set(0, 1.74, -0.2);
+    for (const e of [-1, 1]) solid(lathe([[0.001, 0], [0.09, 0], [0.09, 0.025], [0.03, 0.05], [0.02, 0.1], [0.02, 1.2], [0.028, 1.25], [0.02, 1.3], [0.02, 2.18], [0.035, 2.2], [0.03, 2.24], [0.001, 2.27]], 18), M.brass, e * 0.72, 0, -0.2, st);
+    // turned wooden pedestal with a felt top
+    solid(lathe([[0.001, 0], [0.3, 0], [0.31, 0.04], [0.27, 0.08], [0.2, 0.11], [0.13, 0.18], [0.12, 0.26], [0.17, 0.4], [0.18, 0.48], [0.13, 0.58], [0.12, 0.63], [0.22, 0.7], [0.3, 0.73], [0.31, 0.77], [0.001, 0.775]], 36), M.wood, 0, 0, 0.1, st);
+    solid(new THREE.CylinderGeometry(0.27, 0.27, 0.006, 36), M.felt, 0, 0.779, 0.1, st); solid(new THREE.TorusGeometry(0.275, 0.008, 8, 40), M.brass, 0, 0.78, 0.1, st).rotation.x = Math.PI / 2;
+    const p = new THREE.Group(); p.position.set(0, 0.905, 0.1); prop(p); g.add(p); props.push(p);
+  });
+  // Chandelier
+  const ch = new THREE.Group(); ch.position.set(0, 2.95, 0.6); still.add(ch);
+  solid(new THREE.CylinderGeometry(0.01, 0.01, 0.5, 8), M.brass, 0, 0.3, 0, ch); solid(lathe([[0.001, -0.14], [0.03, -0.12], [0.07, -0.05], [0.03, 0.02], [0.05, 0.06], [0.015, 0.12]]), M.brass, 0, 0, 0, ch);
+  for (let k = 0; k < 6; k++) {
+    const a = k * Math.PI / 3, arm = new THREE.Group(); arm.rotation.y = a; ch.add(arm);
+    solid(new THREE.TorusGeometry(0.16, 0.009, 8, 20, Math.PI), M.brass, 0.2, -0.04, 0, arm).rotation.x = Math.PI;
+    solid(lathe([[0.01, 0], [0.04, 0.012], [0.02, 0.03]]), M.brass, 0.36, -0.045, 0, arm); solid(lathe([[0.022, 0], [0.045, 0.03], [0.05, 0.07], [0.042, 0.1], [0.06, 0.13]]), M.glass, 0.36, -0.02, 0, arm);
+  }
+  bake(still);
+  const rug = new THREE.Mesh(new THREE.PlaneGeometry(5, 3.4), M.rug); rug.rotation.x = -Math.PI / 2; rug.position.set(0, 0.004, 0.9); lobby.add(rug);
+
+  const sign = makeButton(2.3, 0.42, lobby, '#1c3a2b', () => ['THE POOL CLUB'], null); sign.position.set(0, 2.86, -2.3);
+  sign.redraw((c, w, h) => { plaque(c, w, h, '#1c4a34'); write(c, 'The Pool Club', w / 2, h / 2 - 8, 74, '#f0d08a'); write(c, VERSION, w / 2, h - 34, 17, '#d9b266'); });
+  buttons.splice(buttons.indexOf(sign), 1);
+  const setting = (x, text, change) => { const b = makeButton(0.98, 0.21, lobby, '#3a2114', () => [text()], () => { change(); b.redraw(); }); b.position.set(x, 2.41, -2.05); };
+  const onOff = v => v ? 'On' : 'Off';
+  setting(-1.68, () => 'Bot: ' + botLevel, () => { const n = Object.keys(BOT_LEVELS); botLevel = n[(n.indexOf(botLevel) + 1) % 3]; store.set('level', botLevel); });
+  setting(-0.56, () => 'Trigger lock: ' + onOff(useLock), () => { useLock = !useLock; store.set('lock', useLock); });
+  setting(0.56, () => 'Aim line: ' + onOff(aimHelp), () => { aimHelp = !aimHelp; store.set('aim', aimHelp); });
+  setting(1.68, () => lefty ? 'Left-handed' : 'Right-handed', () => { lefty = !lefty; store.set('lefty', lefty); });
+}
+
+// ==================== SCOREBOARD (floats over the table in VR) ====================
+const board = new THREE.Group(); board.position.set(0, 1.85, 0); arena.add(board);
+const boardFace = makePanel(1.3, 0.62, board);
+const lobbyBtn = makeButton(0.5, 0.15, board, '#1c4a34', () => ['Lobby'], () => goLobby());
+const againBtn = makeButton(0.5, 0.15, board, '#5a1f1f', () => ['Restart'], () => start(mode));
+lobbyBtn.position.set(-0.3, -0.42, 0); againBtn.position.set(0.3, -0.42, 0);
+const $ = id => document.getElementById(id);
+let boardText = '';
+function show(head, line, sub = '', rows = []) {          // rows: [label, [ball numbers left]]
+  const text = JSON.stringify([head, line, sub, rows]);
+  if (text === boardText) return;
+  boardText = text;
+  boardFace.redraw((c, w, h) => {
+    plaque(c, w, h, '#1c3a2b');
+    write(c, head, w / 2, 64, 38, '#d9b266');
+    write(c, line, w / 2, rows.length ? 128 : 170, 60);
+    write(c, sub, w / 2, rows.length ? 190 : 270, 34, '#e3cf9d');
+    rows.forEach(([label, left], i) => {
+      const y = 256 + i * 66;
+      c.textAlign = 'left'; c.fillStyle = '#fff'; c.font = '700 34px Georgia, serif'; c.fillText(label, 50, y, 290);
+      left.forEach((n, k) => {
+        const x = 370 + k * 50;
+        c.fillStyle = n > 8 ? '#fff' : COLORS[n - 1]; c.beginPath(); c.arc(x, y, 20, 0, 7); c.fill();
+        if (n > 8) { c.fillStyle = COLORS[n - 9]; c.fillRect(x - 18, y - 9, 36, 18); }
+        c.strokeStyle = '#fff8'; c.lineWidth = 2; c.beginPath(); c.arc(x, y, 20, 0, 7); c.stroke();
+      });
+    });
+  });
+  $('msg').textContent = [head + ' · ' + line, sub, ...rows.map(([l, b]) => `${l}: ${b.length} left`)].filter(Boolean).join('\n');
+}
+
+// ==================== GAME FLOW ====================
+// states: lobby, aim, place, rolling, think, botshot, over
+let state = 'lobby', mode = null, game = null, acc = 0, aimX = 0, aimZ = -1, pause = 0, afterPause = null;
+const rack = () => {
+  const out = [[0, 0, L / 4]], gap = R * 2.01;
+  [[1], [9, 2], [10, 8, 3], [11, 7, 14, 4], [5, 13, 15, 6, 12]].forEach((row, r) => row.forEach((n, i) =>
+    out.push([n, (i - r / 2) * gap + (Math.random() - 0.5) * 0.0004, -L / 4 - r * gap * 0.8665])));
+  return out;
+};
+function shoot(dx, dz, v) { sim.strike(dx, dz, v); launched(v); }
+function shootCue(d, a, b, cueSpeed) {
+  const r = sim.hit(d, a, b, cueSpeed);
+  launched(r.v);
+  if (r.miscue) { beep(900, 0.12, 0.2, 'sawtooth', 0.4); if (mode !== 'bot') return; const t = JSON.parse(boardText); show(t[0], 'Miscue! The tip slipped', '', t[3]); }
+}
+function launched(v) {
+  acc = 0; state = 'rolling'; hideAim();
+  playHit('ball', v * 0.6);
+  game.onShoot?.();
+}
+function wait(sec, fn) { pause = sec; afterPause = fn; }
+function humanTurn(place = false) {
+  setSpin(0, 0); armed = false;
+  charge = null; locked = null;
+  if (place) {
+    if (!sim.get(0).on) respot(0, 0, L / 4);
+    state = 'place';
+  } else state = 'aim';
+  const b = sim.get(0), target = sim.balls.find(t => t.on && t.n);
+  if (target) { const d = Math.hypot(target.x - b.x, target.z - b.z); aimX = (target.x - b.x) / d; aimZ = (target.z - b.z) / d; } else { aimX = 0; aimZ = -1; }
+}
+function finish(head, line, sub, good) { state = 'over'; hideAim(); show(head, line, sub); chime(good); }
+
+function start(name) {
+  mode = name; game = GAMES[name](); boardText = '';
+  pause = 0; afterPause = null; thinker = null; charge = null; locked = null;
+  lobby.visible = false; arena.visible = true;
+  bot.visible = name === 'bot'; bull.visible = name === 'bull'; botCue.visible = false;
+  pocketGlow.forEach(r => { r.visible = false; });
+  hideAim(); game.begin(); setView();
+}
+function goLobby() {
+  state = 'lobby'; mode = game = null; thinker = null; pause = 0; afterPause = null; charge = null; locked = null;
+  lobby.visible = true; arena.visible = false; cue.visible = botCue.visible = false; hideAim();
+  buttons.forEach(b => b.redraw()); setView(); lobbyMessage();
+}
+
+const isSolid = n => n >= 1 && n <= 7, isStripe = n => n >= 9;
+const onTable = f => sim.balls.filter(b => b.on && b.n && f(b.n)).map(b => b.n).sort((a, b) => a - b);
+
+// ---------- 1v1 vs bot ----------
+function botGame() {
+  let turn = 'you', groups = { you: null, bot: null }, breaking = true, before = [];
+  const other = () => turn === 'you' ? 'bot' : 'you';
+  const legal = who => { if (!groups[who]) return onTable(n => n !== 8); const l = onTable(groups[who] === 'solids' ? isSolid : isStripe); return l.length ? l : [8]; };
+  const board = (line, sub = '') => {
+    const row = (who, name) => [name + (groups[who] ? ` (${groups[who]})` : ''), groups[who] ? legal(who) : []];
+    show('1v1 VS BOT · ' + botLevel, line, sub, groups.you ? [row('you', 'You'), row('bot', 'Bot')] : []);
+  };
+  function next(note, inHand) {
+    if (turn === 'you') {
+      humanTurn(inHand);
+      board(inHand ? 'Place the cue ball' : 'Your turn', note);
+    } else {
+      board("Bot's turn", note);
+      state = 'think'; const b = sim.get(0);
+      if (!b.on) respot(0, 0, L / 4);
+      thinker = botThink(legal('bot'), breaking, inHand); thinkTime = 0;
+    }
+  }
+  return {
+    begin() { setBalls(rack()); next('You break! Hit it hard.', false); },
+    onShoot() { before = legal(turn); if (turn === 'you') board('Nice shot...'); },
+    onStop(log) {
+      const scratch = log.potted.includes(0), pots = log.potted.filter(n => n);
+      const foul = scratch ? 'Scratch!' : log.first === null ? 'Missed every ball!' : !before.includes(log.first) ? 'Hit the wrong ball first!' : '';
+      const wasBreak = breaking; breaking = false;
+      if (pots.includes(8)) {
+        if (wasBreak) respot(8, 0, -L / 4);
+        else {
+          const won = (before[0] === 8 && !foul) === (turn === 'you');
+          store.set(won ? 'wins' : 'losses', store.get(won ? 'wins' : 'losses', 0) + 1);
+          const why = before[0] === 8 && !foul ? 'The 8-ball is in!' : foul ? '8-ball went in on a foul' : '8-ball went in too early';
+          return finish('1v1 VS BOT · ' + botLevel, won ? 'YOU WIN!' : 'BOT WINS', why, won);
+        }
+      }
+      const mine = pots.filter(n => n !== 8);
+      let note = '';
+      if (!wasBreak && !foul && !groups.you && mine.length) {
+        const g = isSolid(mine[0]) ? 'solids' : 'stripes', o = g === 'solids' ? 'stripes' : 'solids';
+        groups[turn] = g; groups[other()] = o;
+        note = `You are ${groups.you}`;
+      }
+      const f = groups[turn] === 'solids' ? isSolid : groups[turn] === 'stripes' ? isStripe : () => true;
+      const again = !foul && mine.some(f);
+      if (foul) note = (turn === 'you' ? 'Foul: ' : 'Bot foul: ') + foul;
+      if (!again) turn = other();
+      if (foul) chime(false);
+      next(note, !!foul);
+    }
+  };
+}
+
+// ---------- Ball Rush: pot as many as you can. The clock only runs while you aim ----------
+function rushGame() {
+  let time = RUSH_SECONDS, score = 0, streak = 0;
+  const board = note => show('BALL RUSH', `${score} points`, `${Math.ceil(time)}s left${note ? '   ' + note : ''}`);
+  let note = '';
+  const scatter = () => {
+    const cueBall = sim.get(0);
+    sim.balls = cueBall?.on ? [cueBall] : []; ballMesh.forEach((m, n) => { if (n) m.visible = false; });
+    if (!cueBall?.on) sim.add(0, 0, L / 4);
+    for (let n = 1; n <= 10; n++) { sim.add(n, ...randomSpot()); ballMesh[n].rotation.set(-0.9, 0, 0); }
+  };
+  return {
+    begin() { setBalls([]); scatter(); humanTurn(); board(); },
+    tick(dt) {
+      if (state !== 'aim' && state !== 'place') return;
+      time -= dt; board(note);
+      if (time <= 0) {
+        const best = Math.max(score, store.get('rush', 0)), record = score > store.get('rush', 0); store.set('rush', best);
+        finish('BALL RUSH', `${score} points`, record ? 'NEW BEST!' : `Best: ${best}`, true);
+      }
+    },
+    onStop(log) {
+      const pots = log.potted.filter(n => n).length, scratch = log.potted.includes(0);
+      if (scratch) { time -= 5; streak = 0; note = 'Scratch! -5s'; chime(false); }
+      else if (pots) { streak++; const gain = pots * 10 + (streak - 1) * 5; score += gain; note = `+${gain}` + (streak > 1 ? `  streak x${streak}` : ''); }
+      else { streak = 0; note = ''; }
+      if (!onTable(() => true).length) { score += 50; note = 'TABLE CLEAR +50'; chime(true); scatter(); }
+      humanTurn(scratch); board(note);
+    }
+  };
+}
+
+// ---------- Bullseye: stop the cue ball on the target ----------
+function bullGame() {
+  let shot = 0, score = 0;
+  const layout = () => {
+    setBalls([[0, 0, L * 0.36]]);
+    bull.position.set((Math.random() - 0.5) * 0.5, 0, -0.1 - Math.random() * 0.65);
+    const blockers = [0, 0, 1, 2, 3, 3][shot] ?? 3;
+    for (let n = 1; n <= blockers; n++) {
+      const z = 0.15 + Math.random() * 0.35, x = (Math.random() - 0.5) * 0.7;
+      if (spotFree(x, z, -1)) sim.add(n, x, z);
+    }
+    drawBalls(0); humanTurn(); aimX = 0; aimZ = -1;
+  };
+  const board = note => show('BULLSEYE', `${score} points`, `Shot ${shot + 1} of ${BULLSEYE_SHOTS}${note ? '   ' + note : '   Stop the ball on the target'}`);
+  return {
+    begin() { layout(); board(); },
+    onStop(log) {
+      const b = sim.get(0), d = b.on ? Math.hypot(b.x - bull.position.x, b.z - bull.position.z) : 9;
+      const got = d < 0.05 ? 100 : d < 0.12 ? 50 : d < 0.2 ? 25 : d < 0.3 ? 10 : 0;
+      score += got; if (got >= 50) chime(true);
+      const note = got === 100 ? 'BULLSEYE! +100' : got ? `+${got}` : b.on ? 'Missed' : 'Scratch!';
+      board(note);
+      wait(1.6, () => {
+        if (++shot >= BULLSEYE_SHOTS) {
+          const old = store.get('bull', 0); store.set('bull', Math.max(old, score));
+          finish('BULLSEYE', `${score} points`, score > old ? 'NEW BEST!' : `Best: ${old}`, true);
+        } else { layout(); board(); }
+      });
+    }
+  };
+}
+
+// ---------- Trick Shots: do it in one shot ----------
+// Pocket numbers: 0,1,2 = left far/middle/near, 3,4,5 = right far/middle/near
+const LEVELS = [
+  { name: 'Straight In', tip: 'Pot the ball in the glowing pocket', cue: [0.12, -0.2], balls: [[1, 0.33, -0.68]], pot: [1], pocket: 3 },
+  { name: 'The Cut', tip: 'Hit the side of the ball', cue: [0.16, 0.06], balls: [[3, -0.34, -0.69]], pot: [3], pocket: 0 },
+  { name: 'Off The Wall', tip: 'Go around: bounce off a cushion', cue: [-0.3, 0.45], balls: [[7, -0.49, -1.05], [9, -0.42, 0.05], [10, -0.36, 0.05], [11, -0.3, 0.05], [12, -0.24, 0.05], [13, -0.48, 0.05]], pot: [7], pocket: 0 },
+  { name: 'Combo', tip: 'Hit the 1 to sink the 8', cue: [0, -0.03], balls: [[1, -0.12, -0.47], [8, -0.42, -0.77]], pot: [8], pocket: 0 },
+  { name: 'Double Corner', tip: 'Sink both balls in one shot', cue: [-0.15, -0.4], balls: [[2, -0.49, -1.06], [4, 0.49, -1.04]], pot: [2, 4] },
+  { name: 'Two For One', tip: 'Split the pair and sink both', cue: [0, 0.18], balls: [[2, -0.04, -0.65], [5, 0.08, -0.61]], pot: [2, 5] }
+];
+function trickGame() {
+  let level = 0, tries = 0, stars = 0;
+  const setup = () => {
+    const l = LEVELS[level];
+    setBalls([[0, ...l.cue], ...l.balls]);
+    pocketGlow.forEach((r, i) => { r.visible = i === l.pocket; });
+    humanTurn();
+  };
+  const board = note => { const l = LEVELS[level]; show(`TRICK SHOTS ${level + 1}/${LEVELS.length}`, l.name, note || `${l.tip}   (try ${tries + 1} of ${TRICK_TRIES})`); };
+  return {
+    begin() { setup(); board(); },
+    onStop(log) {
+      const l = LEVELS[level], ok = trickDone(l, log, sim);
+      tries++;
+      if (ok) { const s = TRICK_TRIES + 1 - tries; stars += s; board(`NAILED IT!  +${s} star${s > 1 ? 's' : ''}`); chime(true); }
+      else { board(tries < TRICK_TRIES ? 'Not quite. Try again!' : 'Out of tries. Next one!'); chime(false); }
+      wait(1.7, () => {
+        if (ok || tries >= TRICK_TRIES) { level++; tries = 0; }
+        if (level >= LEVELS.length) {
+          const old = store.get('trick', 0); store.set('trick', Math.max(old, stars));
+          pocketGlow.forEach(r => { r.visible = false; });
+          finish('TRICK SHOTS', `${stars} / ${LEVELS.length * 3} stars`, stars > old ? 'NEW BEST!' : `Best: ${old}`, true);
+        } else { setup(); board(); }
+      });
+    }
+  };
+}
+const trickDone = (l, log, s) => !log.potted.includes(0) && l.pot.every(n => log.potted.includes(n) && (l.pocket === undefined || s.get(n).hole === l.pocket));
+const GAMES = { bot: botGame, rush: rushGame, bull: bullGame, trick: trickGame };
+
+// ==================== THE BOT ====================
+const bot = robot(arena);
+const botHome = new THREE.Vector3(-1.5, 1.5, -1.3);
+let thinker = null, thinkTime = 0, botShot = null;
+// Works in tiny slices so the headset never stutters
+function* botThink(targets, breaking, inHand) {
+  const cb = sim.get(0), noise = () => (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
+  if (breaking) return { a: Math.atan2(sim.get(1).z - cb.z, sim.get(1).x - cb.x), v: 7.5 };
+  const pathClear = (x, z, tx, tz, skip) => {
+    const d = Math.hypot(tx - x, tz - z), dx = (tx - x) / d, dz = (tz - z) / d, h = castBall(x, z, dx, dz, skip);
+    return !h || h.d > d - 0.001;
+  };
+  const pots = [];
+  for (const n of targets) {
+    const t = sim.get(n);
+    for (const p of POCKETS) {
+      const d = Math.hypot(p.aimX - t.x, p.aimZ - t.z), nx = (p.aimX - t.x) / d, nz = (p.aimZ - t.z) / d;
+      const gx = t.x - nx * 2 * R, gz = t.z - nz * 2 * R;
+      if (Math.abs(gx) > W / 2 - R || Math.abs(gz) > L / 2 - R || !pathClear(t.x, t.z, p.aimX, p.aimZ, [n, 0])) continue;
+      if (p.z === 0 && Math.abs(nx) < 0.5) continue;
+      pots.push({ n, d, nx, nz, gx, gz });
+    }
+  }
+  if (inHand) {                       // put the cue ball straight behind an easy ball
+    let best = null;
+    for (const p of pots) for (const back of [0.25, 0.4, 0.6]) {
+      const x = p.gx - p.nx * back, z = p.gz - p.nz * back;
+      if (spotFree(x, z) && pathClear(x, z, p.gx, p.gz, [0, p.n]) && (!best || p.d + back < best.s)) best = { s: p.d + back, x, z };
+    }
+    if (best) { cb.x = best.x; cb.z = best.z; }
+  }
+  const tries = [];
+  for (const p of pots) {
+    const t = sim.get(p.n), wantX = p.nx, wantZ = p.nz;
+    for (let i = 0; i < 3; i++) {     // shift the contact point to cancel ball friction
+      const q = Math.hypot(p.gx - cb.x, p.gz - cb.z), [ox, oz] = thrown((p.gx - cb.x) / q, (p.gz - cb.z) / q, p.nx, p.nz, 1.6);
+      const e = Math.atan2(ox * wantZ - oz * wantX, ox * wantX + oz * wantZ), c = Math.cos(e), sn = Math.sin(e);
+      [p.nx, p.nz] = [p.nx * c - p.nz * sn, p.nx * sn + p.nz * c];
+      p.gx = t.x - p.nx * 2 * R; p.gz = t.z - p.nz * 2 * R;
+    }
+    const d = Math.hypot(p.gx - cb.x, p.gz - cb.z), dx = (p.gx - cb.x) / d, dz = (p.gz - cb.z) / d, cut = dx * p.nx + dz * p.nz;
+    if (cut < 0.25 || !pathClear(cb.x, cb.z, p.gx, p.gz, [0, p.n])) continue;
+    tries.push({ a: Math.atan2(dz, dx), hard: (d + p.d * 1.5) / cut });
+  }
+  tries.sort((a, b) => a.hard - b.hard);
+  let best = null;
+  const test = function* (a, v) {
+    const s = sim.clone(); s.strike(Math.cos(a), Math.sin(a), v);
+    for (let i = 0; i < 8000 && s.step(); i++) if (i % 80 === 0) yield;
+    const bad = s.log.potted.includes(0) || !targets.includes(s.log.first), eight = s.log.potted.includes(8) && targets[0] !== 8;
+    return eight ? -500 : bad ? -100 : s.log.potted.filter(n => targets.includes(n)).length * 100;
+  };
+  for (const t of tries.slice(0, 10)) for (const v of [1.7, 2.6, 3.6]) {
+    if (thinkTime > 4) break;
+    const s = (yield* test(t.a, v)) - t.hard * 4 - v;
+    if (!best || s > best.s) best = { s, a: t.a, v };
+    if (s > 60) break;
+  }
+  if (!best || best.s < -50) {        // nothing easy: look for any legal hit
+    const o = Math.random() * 7;
+    for (let i = 0; i < 60 && (!best || thinkTime < 6); i++) {
+      const a = o + i * Math.PI / 30, v = 2.4, s = yield* test(a, v);
+      if (!best || s > best.s) best = { s, a, v };
+      if (s > 50) break;
+    }
+  }
+  best.a += noise() * BOT_LEVELS[botLevel] * Math.PI / 180;
+  return best;
+}
+const botGoal = new THREE.Vector3(), lookAt = new THREE.Vector3();
+function updateBot(dt) {
+  if (state === 'think' && thinker) {
+    thinkTime += dt;
+    const end = performance.now() + 4;
+    let r;
+    do r = thinker.next(); while (!r.done && performance.now() < end);
+    if (r.done) { botShot = r.value; botShot.t = 0; thinker = null; state = 'botshot'; }
+  }
+  const b = sim.get(0);
+  if (state === 'botshot') {
+    const s = botShot, dx = Math.cos(s.a), dz = Math.sin(s.a);
+    s.t += dt;
+    // line up, pull back, hit
+    const gap = s.t < 0.9 ? 0.06 : s.t < 1.6 ? 0.06 + (s.t - 0.9) / 0.7 * (0.06 + s.v * 0.03) : (0.12 + s.v * 0.03) * (1 - (s.t - 1.6) / 0.09);
+    cueAtBall(botCue, dx, dz, Math.max(0, gap));
+    botGoal.copy(botCue.position).addScaledVector(tmpDir, -1.25); botGoal.y += 0.22;
+    lookAt.set(b.x, TABLE_Y, b.z);
+    if (s.t >= 1.69) { shoot(dx, dz, s.v); s.hide = 0.5; }
+  } else {
+    if (botCue.visible && botShot && (botShot.hide -= dt) < 0) botCue.visible = false;
+    if (state !== 'rolling' || !botCue.visible) botGoal.copy(botHome);
+    lookAt.set(b?.x || 0, TABLE_Y + 0.4, b?.z || 0);
+  }
+  bot.position.lerp(botGoal, Math.min(1, dt * 5));
+  bot.position.y += Math.sin(performance.now() / 500) * 0.0008;
+  // the robot's face is on its -z side, so aim +z away from the target
+  bot.lookAt(bot.position.x * 2 - lookAt.x, bot.position.y * 2 - lookAt.y, bot.position.z * 2 - lookAt.z);
+}
+
+// ==================== VR HANDS ====================
+const hands = {}, rays = [];
+for (let i = 0; i < 2; i++) {
+  const grip = renderer.xr.getControllerGrip(i), ray = renderer.xr.getController(i);
+  const glove = makeGlove(); grip.add(glove);
+  const beam = makeLine(0xf0d08a, 2); beam.geometry.attributes.position.setXYZ(1, 0, 0, -1); ray.add(beam);
+  ray.addEventListener('connected', e => { ray.side = e.data.handedness; glove.scale.x = ray.side === 'left' ? -1 : 1; hands[ray.side] = { grip, ray, source: e.data, held: false, turned: false }; });
+  ray.addEventListener('disconnected', () => { if (hands[ray.side]?.ray === ray) delete hands[ray.side]; ray.hit = null; });
+  ray.addEventListener('selectstart', () => {
+    wakeAudio(); const h = hands[ray.side]; if (!h) return;
+    if (ray.hit) return press(ray.hit, ray.side);
+    if (state === 'place' && ray.side === backHand()) return placeBall();
+    h.held = true;
+  });
+  ray.addEventListener('selectend', () => { if (hands[ray.side]) hands[ray.side].held = false; });
+  rays.push({ ray, beam });
+  player.add(grip, ray);
+}
+const backHand = () => lefty ? 'left' : 'right', frontHand = () => lefty ? 'right' : 'left';
+function press(b, side) { if (!b.onClick) return; beep(700, 0.07, 0.12, 'triangle', 1.4); buzz(side, 0.4, 30); b.onClick(); }
+
+const caster = new THREE.Raycaster(), rayMat = new THREE.Matrix4(), tablePlane = new THREE.Plane(UP, -(TABLE_Y + R)), spot = new THREE.Vector3();
+function shownButtons() { return buttons.filter(b => b.onClick && (b.parent === board ? arena.visible && inVR() : lobby.visible)); }
+function pick() { return caster.intersectObjects(shownButtons(), false)[0]; }
+function setHover(list) { for (const b of buttons) { const h = list.includes(b); if (h !== !!b.hover) { b.hover = h; b.redraw(); } } }
+function aimRay(ray) { rayMat.identity().extractRotation(ray.matrixWorld); caster.ray.origin.setFromMatrixPosition(ray.matrixWorld); caster.ray.direction.set(0, 0, -1).applyMatrix4(rayMat); }
+function movePlaced() {              // cue ball follows the pointer during ball-in-hand
+  if (!caster.ray.intersectPlane(tablePlane, spot)) return;
+  const x = Math.max(-W / 2 + R, Math.min(W / 2 - R, spot.x)), z = Math.max(-L / 2 + R, Math.min(L / 2 - R, spot.z));
+  if (spotFree(x, z)) { const b = sim.get(0); b.x = x; b.z = z; }
+}
+function placeBall() { beep(500, 0.08, 0.15); humanTurn(false); show(JSON.parse(boardText)[0], mode === 'bot' ? 'Your turn' : JSON.parse(boardText)[1], '', JSON.parse(boardText)[3]); }
+
+function updateRays() {
+  const hovered = [];
+  for (const { ray, beam } of rays) {
+    beam.visible = false; ray.hit = null;
+    if (!hands[ray.side] || hands[ray.side].ray !== ray) continue;
+    aimRay(ray);
+    const h = locked ? null : pick();
+    if (h) { ray.hit = h.object; hovered.push(h.object); }
+    const placing = state === 'place' && ray.side === backHand();
+    if (placing && !h) movePlaced();
+    beam.visible = !!h || state === 'lobby' || placing;
+    beam.scale.z = h ? h.distance : placing ? Math.min(4, caster.ray.origin.distanceTo(spot)) : 3;
+  }
+  setHover(hovered);
+}
+
+const stick = h => { const a = h?.source.gamepad?.axes; return a?.length >= 4 ? { x: a[2], y: a[3] } : { x: 0, y: 0 }; };
+const fwd = new THREE.Vector3(), rgt = new THREE.Vector3(), head = new THREE.Vector3();
+function movePlayer(dt) {
+  if (locked) return;
+  const m = stick(hands.left);
+  if (Math.hypot(m.x, m.y) > 0.15) {
+    camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize(); rgt.crossVectors(fwd, UP);
+    player.position.addScaledVector(fwd, -m.y * WALK_SPEED * dt).addScaledVector(rgt, m.x * WALK_SPEED * dt);
+    camera.getWorldPosition(head);
+    player.position.x += Math.max(-3.7, Math.min(3.7, head.x)) - head.x;
+    player.position.z += Math.max(-3.7, Math.min(3.7, head.z)) - head.z;
+  }
+  const t = stick(hands.right).x, h = hands.right;
+  if (h && Math.abs(t) > 0.7 && !h.turned) {
+    const a = -Math.sign(t) * TURN;
+    camera.getWorldPosition(head);
+    player.position.sub(head).applyAxisAngle(UP, a).add(head); player.rotation.y += a; h.turned = true;
+  } else if (h && Math.abs(t) < 0.3) h.turned = false;
+}
+// Stand the player at x,z looking down the room
+let needView = 0;
+function setView() {
+  const lob = state === 'lobby';
+  if (inVR()) { needView = 3; return; }
+  fitScreen();
+  player.position.set(0, 0, 0); player.rotation.set(0, 0, 0);
+  const tall = camera.aspect < 1;
+  camera.position.set(0, lob ? 1.75 : tall ? 3 : 2.25, lob ? 3.7 : tall ? 2.6 : 2.3);
+  orbit.target.set(0, lob ? 1.75 : TABLE_Y, lob ? 0 : 0.1);
+  orbit.enabled = !lob; orbit.update();
+}
+function placeInVR() {
+  const lob = state === 'lobby', e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+  player.rotation.set(0, -e.y, 0);
+  const off = new THREE.Vector3(camera.position.x, 0, camera.position.z).applyAxisAngle(UP, -e.y);
+  player.position.set(-off.x, 0, (lob ? 1 : L / 2 + 0.65) - off.z);
+}
+
+// ==================== VR CUE ====================
+let locked = null;                    // trigger lock: the cue line is frozen while a trigger is held
+let armed = false;                    // the tip has been behind the ball, so pushing through counts as a hit
+const TIP_CURVE = 0.76;               // a round tip touches a little closer to the middle than the cue's center line
+const pB = new THREE.Vector3(), pF = new THREE.Vector3(), cueDir = new THREE.Vector3(), smooth = new THREE.Vector3(0, 0, -1), steady = new THREE.Vector3(), tip = new THREE.Vector3(), gapV = new THREE.Vector3();
+let trail = [];                       // last few back-hand positions, to measure real cue speed
+function cueSpeed(d) {
+  if (trail.length < 2) return 0;
+  const a = trail[0], b = trail[trail.length - 1];
+  return gapV.subVectors(b.p, a.p).dot(d) / Math.max(0.004, b.t - a.t);
+}
+function vrShot(d, a, b, speed) {
+  const s = Math.min(9, speed);
+  buzz(backHand(), Math.min(1, 0.25 + s / 5), 50); buzz(frontHand(), Math.min(0.6, 0.15 + s / 9), 35);
+  locked = null; armed = false;
+  for (const h of Object.values(hands)) h.held = false;
+  shootCue(d, a, b, s);
+}
+let cueTime = 0;
+function updateVRCue(dt) {
+  const back = hands[backHand()], front = hands[frontHand()];
+  if (!back || state === 'lobby') { cue.visible = false; locked = null; armed = false; trail = []; return; }
+  back.grip.getWorldPosition(pB);
+  front?.grip.getWorldPosition(pF);
+  if (front && pB.distanceTo(pF) > 0.12) cueDir.subVectors(pF, pB).normalize();
+  else { aimRay(back.ray); cueDir.copy(caster.ray.direction); }
+  // Take out tiny hand shakes, but follow real movement right away
+  smooth.lerp(cueDir, 1 - Math.exp(-dt * (9 + Math.min(70, smooth.angleTo(cueDir) * 1600)))).normalize();
+  steady.lerp(pB, 1 - Math.exp(-dt * (12 + Math.min(80, steady.distanceTo(pB) * 1500))));
+  cueTime += dt; trail.push({ p: pB.clone(), t: cueTime }); while (trail.length > 2 && cueTime - trail[0].t > 0.045) trail.shift();
+  if (state !== 'aim') { locked = null; armed = false; hideAim(); }
+  const held = back.held || front?.held;
+
+  if (locked) {
+    if (!held || !useLock) { locked = null; return; }
+    const l = locked, fine = stick(hands.left).x, spin = stick(hands.right);
+    if (Math.abs(fine) > 0.2) l.d.applyAxisAngle(UP, -fine * Math.abs(fine) * 0.12 * dt);    // left stick: tiny aim changes
+    if (Math.abs(spin.x) > 0.2) l.a += spin.x * 0.6 * dt;                                       // right stick: move the tip
+    if (Math.abs(spin.y) > 0.2) l.b -= spin.y * 0.6 * dt;
+    const h = Math.hypot(l.a, l.b); if (h > 0.5) { l.a *= 0.5 / h; l.b *= 0.5 / h; }
+    const gap = l.gap - (pB.dot(l.pull) - l.reach), speed = cueSpeed(l.pull), flat = Math.hypot(l.d.x, l.d.z);
+    showAim(l.d.x / flat, l.d.z / flat, l.a); showTip(l.a, l.b);
+    cueTouching(cue, l.d, l.a, l.b, Math.max(0, Math.min(0.6, gap)));
+    readyRing.visible = true; readyRing.position.set(sim.get(0).x, 0.003, sim.get(0).z);
+    if (gap <= 0 && speed > 0.1) vrShot(l.d, l.a, l.b, speed);
+    return;
+  }
+
+  tip.copy(steady).addScaledVector(smooth, HOLD + gapV.subVectors(pB, steady).dot(smooth));
+  pointCue(cue, tip, smooth);
+  if (state !== 'aim') return;
+  // Where does the real cue line pass the ball?
+  const c = ballMid(), along = gapV.subVectors(c, tip).dot(smooth), flat = Math.hypot(smooth.x, smooth.z);
+  cueAxes(smooth);
+  gapV.copy(tip).addScaledVector(smooth, along).sub(c);
+  const rawA = gapV.dot(tmpR) / R, rawB = gapV.dot(tmpU) / R, raw = Math.hypot(rawA, rawB);
+  let a = rawA * TIP_CURVE, b = rawB * TIP_CURVE;
+  if (useLock) {                      // helper: halve small mistakes, center big ones
+    const k = 0.5 * Math.max(0, Math.min(1, (2.4 - raw) / 1.4)); a = rawA * k; b = rawB * k;
+    if (Math.hypot(a, b) < 0.08) a = b = 0;
+  }
+  const near = flat > 0.55 && along > -0.35 && along < 0.8 && raw < (useLock ? 5 : 2.2);
+  if (!near) { armed = false; return hideAim(); }
+  showAim(smooth.x / flat, smooth.z / flat, a); showTip(a, b);
+  readyRing.visible = raw < (useLock ? 5 : 1.25); readyRing.position.set(c.x, 0.003, c.z);
+
+  if (useLock) {
+    if (!held) return;
+    const dx = smooth.x / flat, dz = smooth.z / flat, d = tilted(new THREE.Vector3(), dx, dz, Math.max(cueTilt(dx, dz), Math.asin(Math.max(-1, Math.min(1, -smooth.y)))));
+    locked = { d, a, b, pull: smooth.clone(), reach: pB.dot(smooth), gap: Math.max(0.08, Math.min(0.3, along - R)) };
+    buzz(frontHand(), 0.3, 25);
+    return;
+  }
+  // All hands: the tip hits the ball exactly where and how fast you push it
+  const h = Math.hypot(a, b), touch = h < 1 ? along - Math.sqrt(1 - h * h) * R : 1;
+  if (touch > 0.004) { armed = h < 1; return; }
+  if (!armed || !front) return;
+  const speed = cueSpeed(smooth);
+  armed = false;
+  if (speed > 0.1 && speed < 12) vrShot(smooth, a, b, speed);
+}
+
+// ==================== COMPUTER / PHONE CONTROLS ====================
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+orbit.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_ROTATE };
+orbit.maxDistance = 4; orbit.minDistance = 0.7; orbit.maxPolarAngle = 1.45; orbit.enablePan = false;
+const mouse = new THREE.Vector2();
+function aimMouse(e) { mouse.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2); camera.updateMatrixWorld(); caster.setFromCamera(mouse, camera); }
+function pointerAim() {
+  if (state === 'place') movePlaced();
+  else if (state === 'aim' && !charge && caster.ray.intersectPlane(tablePlane, spot)) {
+    const b = sim.get(0), x = spot.x - b.x, z = spot.z - b.z, d = Math.hypot(x, z);
+    if (d > 0.04) { aimX = x / d; aimZ = z / d; }
+  }
+}
+let dragging = false;
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (inVR() || e.button !== 0 || !e.isPrimary) return;
+  aimMouse(e);
+  if (state === 'lobby') { const h = pick(); if (h) press(h.object); return; }
+  dragging = true; pointerAim();
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (inVR() || !e.isPrimary) return;
+  aimMouse(e);
+  if (state === 'lobby') { const h = pick(); setHover(h ? [h.object] : []); document.body.style.cursor = h ? 'pointer' : ''; }
+  else { document.body.style.cursor = ''; if (dragging || state === 'place') pointerAim(); }
+});
+addEventListener('pointerup', () => { if (dragging && state === 'place') placeBall(); dragging = false; });
+let charge = null;
+const chargePower = () => { const t = (performance.now() - charge) / 1400 % 2; return t < 1 ? t : 2 - t; };   // goes up, then back down
+const chargeOn = () => { wakeAudio(); if (state === 'aim' && !inVR() && charge === null) charge = performance.now(); };
+const chargeOff = () => { if (charge === null) return; const p = chargePower(); charge = null; if (state === 'aim') shootCue(tilted(tmpDir, aimX, aimZ, cueTilt(aimX, aimZ)), spinA, spinB, 0.3 + p * p * (MAX_CUE - 0.3)); };
+let spinA = 0, spinB = 0;             // tip position, set on the little ball in the corner
+function setSpin(a, b) { const h = Math.hypot(a, b), k = h > 0.5 ? 0.5 / h : h < 0.08 ? 0 : 1; spinA = a * k; spinB = b * k; const i = $('spin').firstElementChild; i.style.left = 50 + spinA * 50 + '%'; i.style.top = 50 - spinB * 50 + '%'; }
+const spinAt = e => { if (e.buttons) { const r = $('spin').getBoundingClientRect(); setSpin((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2); } };
+$('spin').addEventListener('pointerdown', e => { $('spin').setPointerCapture(e.pointerId); spinAt(e); }); $('spin').addEventListener('pointermove', spinAt);
+$('shoot').addEventListener('pointerdown', chargeOn);
+addEventListener('pointerup', chargeOff);
+addEventListener('pointercancel', () => { charge = null; dragging = false; });
+$('shoot').addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) chargeOn(); } });
+addEventListener('keyup', e => { if (e.code === 'Space') chargeOff(); });
+$('bLobby').onclick = e => { e.target.blur(); goLobby(); };
+$('bAgain').onclick = e => { e.target.blur(); start(mode); };
+function updateDesktop() {
+  const canAim = state === 'aim';
+  $('shoot').hidden = $('power').hidden = $('spin').hidden = !canAim;
+  $('bLobby').hidden = $('bAgain').hidden = state === 'lobby';
+  if (!canAim) { cue.visible = false; hideAim(); return; }
+  const p = charge === null ? 0 : chargePower();
+  $('power').firstElementChild.style.width = p * 100 + '%';
+  showAim(aimX, aimZ, spinA);
+  cueAtBall(cue, aimX, aimZ, 0.03 + p * 0.25, spinA, spinB);
+}
+
+// ==================== VR CHECK ====================
+let vrNote = '';
+function lobbyMessage() { if (state === 'lobby') $('msg').textContent = VERSION + ' · Pick a game.' + (vrNote ? '\n' + vrNote : ''); }
+async function checkVR() {
+  let ready = false;
+  try { ready = await navigator.xr.isSessionSupported('immersive-vr'); } catch { /* blocked or missing */ }
+  vrNote = ready ? 'VR is ready! Press ENTER VR.'
+    : window.self !== window.top ? 'VR is blocked in this preview. Open the game from its own website link.'
+    : !window.isSecureContext || location.protocol === 'file:' ? 'VR needs an https link. Put this file on GitHub Pages.'
+    : 'For VR, open this link in your Quest browser.';
+  lobbyMessage();
+}
+navigator.xr?.addEventListener?.('devicechange', checkVR);
+
+function fitScreen() {
+  if (inVR()) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = Math.max(58, 2 * Math.atan((state === 'lobby' ? 0.9 : 0.66) / camera.aspect) * 180 / Math.PI);
+  camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+}
+addEventListener('resize', fitScreen);
+renderer.xr.addEventListener('sessionstart', () => { orbit.enabled = false; charge = null; needView = 5; $('shoot').hidden = $('power').hidden = $('spin').hidden = true; wakeAudio(); });
+renderer.xr.addEventListener('sessionend', () => { locked = null; cue.visible = false; hideAim(); fitScreen(); setView(); });
+
+// ==================== GAME LOOP ====================
+const clock = new THREE.Clock();
+function frame() {
+  const raw = clock.getDelta(), dt = Math.min(raw, 0.05);
+  if (inVR()) {
+    if (needView && --needView === 0) placeInVR();
+    movePlayer(dt); player.updateMatrixWorld(true);
+    updateRays(); updateVRCue(raw);
+    camera.getWorldPosition(head); board.rotation.y = Math.atan2(head.x, head.z);
+  } else updateDesktop();
+  board.visible = inVR();
+
+  if (state === 'lobby') props.forEach((p, i) => { p.rotation.y = Math.sin(performance.now() / 1600 + i) * 0.35; });
+  else {
+    if (pause > 0 && (pause -= dt) <= 0) { const f = afterPause; afterPause = null; f?.(); }
+    game?.tick?.(dt);
+    if (state === 'rolling') {
+      acc += dt;
+      let moving = true;
+      while (acc >= STEP && moving) { acc -= STEP; moving = sim.step(playHit); }
+      if (!moving) { state = 'settle'; game.onStop(sim.log); }
+    }
+    if (mode === 'bot') updateBot(dt);
+    drawBalls(dt);
+  }
+  renderer.render(scene, camera);
+}
+buildLobby(); fitScreen(); goLobby(); checkVR();
+renderer.setAnimationLoop(frame);
+</script>
+</body>
+</html>
