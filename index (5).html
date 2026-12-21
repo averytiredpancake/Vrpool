@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Pool</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #111; }
+  #help { position: fixed; top: 12px; left: 12px; color: #fff; font: 16px sans-serif; max-width: 90vw; }
+</style>
+<!-- This tells the browser where to download Three.js (the 3D engine) -->
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="help">Drag to look around.</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===== 1. SETTINGS (safe to change!) =====
+// In VR, 1 unit = 1 real meter, so these are real pool table sizes.
+const TABLE_WIDTH  = 1.12;
+const TABLE_LENGTH = 2.24;
+const TABLE_HEIGHT = 0.76;    // floor to cloth
+const BALL_RADIUS  = 0.0286;
+const WALK_SPEED   = 1.5;     // meters per second
+const TURN_ANGLE   = Math.PI / 6;  // 30 degrees per snap turn
+const CLOTH_COLOR  = 0x0b7a4b;
+const WOOD_COLOR   = 0x5a2f17;
+const WALL_COLOR   = 0x34405a;
+const ROOM_SIZE    = 8;
+
+// ===== 2. SCENE, CAMERA, RENDERER =====
+// Scene = the world. Camera = your eyes. Renderer = draws it.
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111111);
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 50);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.xr.enabled = true;   // <-- this line turns on VR
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+// The headset controls the camera, so we can't move the camera ourselves.
+// Instead we put it in a "player" group and move the group.
+const player = new THREE.Group();
+player.add(camera);
+scene.add(player);
+
+// ===== 3. LIGHTS =====
+scene.add(new THREE.HemisphereLight(0xffffff, 0x554433, 1.3));
+const lamp = new THREE.SpotLight(0xfff0d0, 25, 8, 0.95, 0.5);
+lamp.position.set(0, 2.7, 0);
+lamp.castShadow = true;
+lamp.shadow.mapSize.set(1024, 1024);
+lamp.shadow.bias = -0.0005;
+scene.add(lamp, lamp.target);
+
+// ===== 4. HELPER: make a box =====
+function addBox(width, height, depth, color, x, y, z, parent = scene) {
+  const box = new THREE.Mesh(
+    new THREE.BoxGeometry(width, height, depth),
+    new THREE.MeshStandardMaterial({ color, roughness: 0.75 })
+  );
+  box.position.set(x, y, z);
+  box.castShadow = box.receiveShadow = true;
+  parent.add(box);
+  return box;
+}
+
+// ===== 5. ROOM =====
+const half = ROOM_SIZE / 2;
+addBox(ROOM_SIZE, 0.1, ROOM_SIZE, 0x6b4a33, 0, -0.05, 0);        // floor
+addBox(ROOM_SIZE, 3, 0.1, WALL_COLOR, 0, 1.5, -half);
+addBox(ROOM_SIZE, 3, 0.1, WALL_COLOR, 0, 1.5,  half);
+addBox(0.1, 3, ROOM_SIZE, WALL_COLOR, -half, 1.5, 0);
+addBox(0.1, 3, ROOM_SIZE, WALL_COLOR,  half, 1.5, 0);
+
+// ===== 6. POOL TABLE =====
+const table = new THREE.Group();
+table.position.y = TABLE_HEIGHT;   // inside the table, y = 0 is the cloth
+scene.add(table);
+
+const W = TABLE_WIDTH, L = TABLE_LENGTH;
+const CUSHION = 0.05, WOOD = 0.12, RAIL_HEIGHT = 0.037, POCKET = 0.062;
+
+addBox(W + 0.1, 0.05, L + 0.1, CLOTH_COLOR, 0, -0.025, 0, table);              // cloth
+addBox(W + 0.3, 0.17, L + 0.3, WOOD_COLOR, 0, -0.136, 0, table);               // body
+for (const side of [-1, 1]) {
+  // wooden rails
+  addBox(WOOD, 0.09, L + 2 * (CUSHION + WOOD), WOOD_COLOR,
+         side * (W / 2 + CUSHION + WOOD / 2), RAIL_HEIGHT - 0.045, 0, table);
+  addBox(W + 2 * CUSHION, 0.09, WOOD, WOOD_COLOR,
+         0, RAIL_HEIGHT - 0.045, side * (L / 2 + CUSHION + WOOD / 2), table);
+  // cushions, with gaps left for the pockets
+  addBox(W - 2 * POCKET, RAIL_HEIGHT, CUSHION, CLOTH_COLOR,
+         0, RAIL_HEIGHT / 2, side * (L / 2 + CUSHION / 2), table);
+  for (const end of [-1, 1]) {
+    addBox(CUSHION, RAIL_HEIGHT, L / 2 - 2 * POCKET, CLOTH_COLOR,
+           side * (W / 2 + CUSHION / 2), RAIL_HEIGHT / 2, end * L / 4, table);
+    // legs
+    addBox(0.13, TABLE_HEIGHT - 0.2, 0.13, WOOD_COLOR,
+           side * W * 0.42, -(TABLE_HEIGHT + 0.2) / 2, end * L * 0.42, table);
+  }
+}
+
+// 6 pockets. We save them because step 3 checks if a ball fell in.
+const pockets = [];
+for (const x of [-1, 1]) for (const z of [-1, 0, 1]) {
+  const extra = z === 0 ? 0.04 : 0.02;
+  const pocket = new THREE.Mesh(
+    new THREE.CylinderGeometry(POCKET, POCKET, RAIL_HEIGHT + 0.003, 32),
+    new THREE.MeshBasicMaterial({ color: 0x050505 })
+  );
+  pocket.position.set(x * (W / 2 + extra), RAIL_HEIGHT / 2, z * (L / 2 + extra));
+  table.add(pocket);
+  pockets.push(pocket);
+}
+
+// ===== 7. BALLS =====
+const COLORS = ['#f4c20d', '#1a4fc4', '#d62828', '#5b2a86', '#f07818', '#12753b', '#7d1f2b', '#151515'];
+
+// Paint the ball's picture onto a small canvas, then wrap it on a sphere.
+function ballTexture(number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512; canvas.height = 256;
+  const c = canvas.getContext('2d');
+  const color = COLORS[(number - 1) % 8];
+  c.fillStyle = (number === 0 || number > 8) ? '#fffdf2' : color;
+  c.fillRect(0, 0, 512, 256);
+  if (number > 8) { c.fillStyle = color; c.fillRect(0, 64, 512, 128); }  // stripe
+  if (number > 0) {
+    for (const x of [128, 384]) {
+      c.fillStyle = '#fffdf2';
+      c.beginPath(); c.arc(x, 128, 40, 0, Math.PI * 2); c.fill();
+      c.fillStyle = '#111';
+      c.font = 'bold 48px sans-serif';
+      c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.fillText(number, x, 131);
+    }
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+const balls = [];
+const ballShape = new THREE.SphereGeometry(BALL_RADIUS, 32, 20);
+function addBall(number, x, z) {
+  const ball = new THREE.Mesh(ballShape,
+    new THREE.MeshStandardMaterial({ map: ballTexture(number), roughness: 0.15 }));
+  ball.position.set(x, BALL_RADIUS, z);
+  ball.rotation.x = -0.9;          // tip the number up toward you
+  ball.castShadow = true;
+  ball.userData.number = number;
+  table.add(ball);
+  balls.push(ball);
+}
+
+addBall(0, 0, L / 4);              // cue ball
+const RACK = [[1], [9, 2], [10, 8, 3], [11, 7, 14, 4], [5, 13, 15, 6, 12]];
+const GAP = BALL_RADIUS * 2.01;    // tiny gap so balls don't overlap
+RACK.forEach((row, r) => row.forEach((number, i) =>
+  addBall(number, (i - r / 2) * GAP, -L / 4 - r * GAP * Math.sqrt(3) / 2)));
+
+// ===== 8. VR CONTROLLERS =====
+// A "grip" follows where your real hand is. We attach a simple hand to it.
+const hands = {};
+for (let i = 0; i < 2; i++) {
+  const grip = renderer.xr.getControllerGrip(i);
+  addBox(0.05, 0.04, 0.11, 0x66ccff, 0, 0, 0, grip);
+  grip.addEventListener('connected', e => {
+    hands[e.data.handedness] = { grip, source: e.data, turned: false };
+  });
+  grip.addEventListener('disconnected', () => {
+    for (const side in hands) if (hands[side].grip === grip) delete hands[side];
+  });
+  player.add(grip);
+}
+
+function stick(hand) {             // read a thumbstick: x and y from -1 to 1
+  const a = hand?.source.gamepad?.axes;
+  return a && a.length >= 4 ? { x: a[2], y: a[3] } : { x: 0, y: 0 };
+}
+
+const UP = new THREE.Vector3(0, 1, 0);
+const forward = new THREE.Vector3(), right = new THREE.Vector3(), head = new THREE.Vector3();
+
+function movePlayer(dt) {
+  // Left stick = walk in the direction you're looking
+  const move = stick(hands.left);
+  if (Math.hypot(move.x, move.y) > 0.15) {
+    camera.getWorldDirection(forward);
+    forward.y = 0; forward.normalize();
+    right.crossVectors(forward, UP);
+    player.position.addScaledVector(forward, -move.y * WALK_SPEED * dt);
+    player.position.addScaledVector(right, move.x * WALK_SPEED * dt);
+  }
+  // Right stick = snap turn (smooth turning makes many people feel sick)
+  const turn = stick(hands.right);
+  if (Math.abs(turn.x) > 0.7 && !hands.right.turned) {
+    const angle = -Math.sign(turn.x) * TURN_ANGLE;
+    camera.getWorldPosition(head);
+    player.position.sub(head).applyAxisAngle(UP, angle).add(head);  // spin around your head
+    player.rotateY(angle);
+    hands.right.turned = true;
+  } else if (Math.abs(turn.x) < 0.3 && hands.right) {
+    hands.right.turned = false;
+  }
+}
+
+// ===== 9. COMPUTER PREVIEW =====
+const orbit = new OrbitControls(camera, renderer.domElement);
+function desktopView() {
+  player.position.set(0, 0, 0);
+  player.rotation.set(0, 0, 0);
+  camera.position.set(1.2, 1.9, 2.3);
+  orbit.target.set(0, TABLE_HEIGHT, 0);
+  orbit.maxDistance = 3.7;
+  orbit.maxPolarAngle = 1.5;
+  orbit.enabled = true;
+  orbit.update();
+}
+desktopView();
+renderer.xr.addEventListener('sessionstart', () => {
+  orbit.enabled = false;
+  player.position.set(0, 0, L / 2 + 0.7);   // stand behind the cue ball
+});
+renderer.xr.addEventListener('sessionend', desktopView);
+
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ===== VR CHECK: tell the player if VR can start, and why not =====
+async function checkVR() {
+  const help = document.getElementById('help');
+  let ready = false;
+  try { ready = await navigator.xr.isSessionSupported('immersive-vr'); } catch { /* blocked or missing */ }
+  if (ready) help.textContent = 'VR is ready! Press ENTER VR.';
+  else if (window.self !== window.top) help.textContent = 'VR is blocked in this preview. Open the game from its own website link.';
+  else if (!window.isSecureContext || location.protocol === 'file:') help.textContent = 'VR needs an https link. Put this file on GitHub Pages.';
+  else help.textContent = 'Drag to look around. For VR, open this link in your Quest browser.';
+}
+checkVR();
+navigator.xr?.addEventListener?.('devicechange', checkVR);
+
+// ===== 10. GAME LOOP (runs every frame) =====
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);   // seconds since last frame
+  if (renderer.xr.isPresenting) movePlayer(dt);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
